@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import { renderAlbumArtPng } from './pngRenderer.js';
+import type { AudioSinkId } from './system.js';
 
 interface Track {
   title: string;
   artist: string;
   album: string;
   length: number;
+  isVideo?: boolean;
   colors: [[number, number, number], [number, number, number], [number, number, number]];
   artId: string;
 }
@@ -19,6 +21,9 @@ interface PlayerState {
   position: number;
   shuffle: boolean;
   loop: 'None' | 'Playlist' | 'Track';
+  rate: number;
+  subtitles: boolean;
+  fullscreen: boolean;
   lastUpdatedAt: number;
 }
 
@@ -27,10 +32,11 @@ function makeTrack(
   artist: string,
   album: string,
   length: number,
-  colors: [[number, number, number], [number, number, number], [number, number, number]]
+  colors: [[number, number, number], [number, number, number], [number, number, number]],
+  isVideo = false
 ): Track {
   const artId = crypto.createHash('sha1').update(`${title}:${artist}:${album}`).digest('hex').slice(0, 12);
-  return { title, artist, album, length, colors, artId };
+  return { title, artist, album, length, colors, artId, isVideo };
 }
 
 export class MediaService {
@@ -38,6 +44,7 @@ export class MediaService {
   private activeId = 'org.mpris.MediaPlayer2.spotify';
   private volume = 68;
   private muted = false;
+  public audioSink: AudioSinkId = 'headphones';
   private artCache = new Map<string, Buffer>();
   public onChange?: (state: ReturnType<MediaService['getState']>) => void;
   public hasSubscribers: () => boolean = () => false;
@@ -53,6 +60,9 @@ export class MediaService {
         position: 42,
         shuffle: false,
         loop: 'Playlist',
+        rate: 1.0,
+        subtitles: false,
+        fullscreen: false,
         lastUpdatedAt: Date.now(),
         tracks: [
           makeTrack('Midnight City Signals', 'Neon Telemetry', 'Late Night Code', 214, [
@@ -74,19 +84,41 @@ export class MediaService {
       },
       {
         id: 'org.mpris.MediaPlayer2.vlc',
-        name: 'VLC',
+        name: 'VLC Video',
         status: 'Paused',
         trackIndex: 0,
         position: 75,
         shuffle: false,
         loop: 'None',
+        rate: 1.0,
+        subtitles: true,
+        fullscreen: false,
         lastUpdatedAt: Date.now(),
         tracks: [
-          makeTrack('Ambient Focus Rain', 'Studio Atmosphere', 'Deep Work', 310, [
-            [38, 92, 118],
-            [26, 42, 64],
-            [109, 141, 255],
-          ]),
+          makeTrack(
+            'Architettura Linux & Wayland (1080p)',
+            'Tech Conference',
+            'VLC Media Player',
+            1840,
+            [
+              [224, 118, 25],
+              [34, 40, 56],
+              [255, 196, 86],
+            ],
+            true
+          ),
+          makeTrack(
+            'Ambient Focus Rain',
+            'Studio Atmosphere',
+            'Deep Work',
+            310,
+            [
+              [38, 92, 118],
+              [26, 42, 64],
+              [109, 141, 255],
+            ],
+            false
+          ),
         ],
       },
     ];
@@ -119,7 +151,7 @@ export class MediaService {
     const now = Date.now();
     for (const p of this.players) {
       if (p.status === 'Playing') {
-        const dt = (now - p.lastUpdatedAt) / 1000;
+        const dt = ((now - p.lastUpdatedAt) / 1000) * p.rate;
         const track = p.tracks[p.trackIndex];
         let pos = p.position + dt;
         if (pos >= track.length) {
@@ -170,6 +202,11 @@ export class MediaService {
       volume: this.volume,
       muted: this.muted,
       vol_source: 'system',
+      audioSink: this.audioSink,
+      rate: active.rate,
+      subtitles: active.subtitles,
+      fullscreen: active.fullscreen,
+      isVideo: Boolean(track.isVideo),
       error: null,
     };
   }
@@ -223,6 +260,20 @@ export class MediaService {
       this.volume = Math.max(0, Math.min(100, Math.round(val)));
     } else if (cmd === 'mute') {
       this.muted = !this.muted;
+    } else if (cmd === 'rate') {
+      const r = Number(m.rate ?? 1);
+      if ([0.5, 0.75, 1, 1.25, 1.5, 2].includes(r)) {
+        active.rate = r;
+      }
+    } else if (cmd === 'subtitles') {
+      active.subtitles = !active.subtitles;
+    } else if (cmd === 'fullscreen') {
+      active.fullscreen = !active.fullscreen;
+    } else if (cmd === 'audio_sink') {
+      const sink = String(m.sink || '') as AudioSinkId;
+      if (sink === 'headphones' || sink === 'speakers' || sink === 'hdmi') {
+        this.audioSink = sink;
+      }
     }
 
     active.lastUpdatedAt = Date.now();

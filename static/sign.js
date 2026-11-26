@@ -1,5 +1,5 @@
 'use strict';
-/* Sezione Firma: firme salvate, albero dei PDF e posizionamento sulle pagine. */
+/* Sezione Firma: firme salvate, albero dei PDF, posizionamento sulle pagine e firma in serie (77). */
 (() => {
   const q = (s) => document.querySelector(s);
   const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
@@ -12,8 +12,11 @@
 
   let sigs = [];
   let tab = 'sigs';
-  let sub = 'list';          // dentro "Le mie firme": 'list' oppure 'draw'
+  let sub = 'list';
   let visited = false;
+  let batchMode = false;
+  const selectedPids = new Set();
+
   const sigUrl = (s) => `/api/signatures/${s.id}/image?v=${s.created}`;
   const sigById = (id) => sigs.find((s) => s.id === id);
 
@@ -24,6 +27,7 @@
     q('#sig-manage').hidden = !(t === 'sigs' && sub === 'list');
     q('#sig-draw').hidden = !(t === 'sigs' && sub === 'draw');
     q('#sig-apply').hidden = t !== 'pdf';
+    q('#batch-toggle').hidden = t !== 'pdf';
     if (t === 'sigs' && sub === 'draw') requestAnimationFrame(fit);
     if (t === 'pdf') showPdfTab();
   }
@@ -71,7 +75,7 @@
   }
 
   async function renameSig(s) {
-    const n = prompt('Nome della firma', s.name);
+    const n = await window.promptInput('Rinomina firma', '', s.name, 'Salva');
     if (n === null || !n.trim()) return;
     try { await api(`/api/signatures/${s.id}`, { method: 'PATCH', body: { name: n.trim() } }); }
     catch (e) { toast(e.message, true); return; }
@@ -80,7 +84,8 @@
   }
 
   async function deleteSig(s) {
-    if (!confirm(`Eliminare la firma «${s.name}»?`)) return;
+    const ok = await window.confirmDanger('Elimina firma', `Eliminare la firma «${s.name}»?`, 'Elimina');
+    if (!ok) return;
     try { await api(`/api/signatures/${s.id}`, { method: 'DELETE' }); }
     catch (e) { toast(e.message, true); return; }
     await loadSigs();
@@ -172,7 +177,6 @@
   cv.addEventListener('pointercancel', endStroke);
   q('#sig-clear').onclick = () => { strokes = []; clearCanvas(); };
 
-  /* PNG trasparente ritagliato attorno al tratto */
   function exportPng() {
     const W = cv.width, H = cv.height;
     const d = ctx.getImageData(0, 0, W, H).data;
@@ -212,17 +216,38 @@
     } catch (e) { toast(e.message, true); }
   };
 
-  /* ---------- albero dei PDF ---------- */
+  /* ---------- albero dei PDF & firma in serie (77) ---------- */
   let tree = null;
   let flat = [];
   const dateFmt = new Intl.DateTimeFormat('it-IT', { day: 'numeric', month: 'short', year: 'numeric' });
   const sizeFmt = (b) => (b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`);
+
+  function syncBatchUi() {
+    q('#batch-toggle').setAttribute('aria-pressed', String(batchMode));
+    const btn = q('#batch-start');
+    btn.hidden = !batchMode;
+    btn.disabled = selectedPids.size === 0;
+    btn.textContent = `Firma selezionati (${selectedPids.size})`;
+  }
+
+  q('#batch-toggle').onclick = () => {
+    batchMode = !batchMode;
+    if (!batchMode) selectedPids.clear();
+    syncBatchUi();
+    if (tree) renderTree();
+  };
+
+  q('#batch-start').onclick = () => {
+    const first = flat.find((f) => selectedPids.has(f.id));
+    if (first) openDoc(first, [...selectedPids]);
+  };
 
   function showPdfTab() {
     if (!sigs.length) {
       q('#pdf-tree').replaceChildren(el('p', 'clip-empty', 'Crea prima una firma nella scheda «Le mie firme».'));
       return;
     }
+    syncBatchUi();
     if (!tree) loadTree(false); else renderTree();
   }
 
@@ -241,13 +266,34 @@
   q('#pdf-search').oninput = () => { if (tree) renderTree(); };
 
   function fileEl(f, showDir) {
+    const wrap = el('div', 'pdf-row-wrap');
+    if (batchMode) {
+      const cb = el('input', 'pdf-batch-cb');
+      cb.type = 'checkbox';
+      cb.checked = selectedPids.has(f.id);
+      cb.setAttribute('aria-label', `Seleziona ${f.name} per firma in serie`);
+      cb.onchange = () => {
+        if (cb.checked) selectedPids.add(f.id); else selectedPids.delete(f.id);
+        syncBatchUi();
+      };
+      wrap.append(cb);
+    }
     const b = el('button', 'pdfitem');
     b.type = 'button';
     const meta = [dateFmt.format(new Date(f.mtime * 1000)), sizeFmt(f.size)];
     if (showDir) meta.unshift(f.dir);
     b.append(el('span', 'pdfname', f.name), el('span', 'pdfmeta', meta.join(' · ')));
-    b.onclick = () => openDoc(f);
-    return b;
+    b.onclick = () => {
+      if (batchMode) {
+        if (selectedPids.has(f.id)) selectedPids.delete(f.id); else selectedPids.add(f.id);
+        syncBatchUi();
+        renderTree();
+      } else {
+        openDoc(f);
+      }
+    };
+    wrap.append(b);
+    return wrap;
   }
 
   function nodeEl(n, open) {
@@ -294,22 +340,24 @@
 
   /* ---------- posizionamento ---------- */
   let doc = null;
+  let batchPids = null;
   let page = 0;
-  let placements = [];        // { uid, page, sig, x, y, w } con x, y, w frazioni della pagina
+  let placements = [];
   let selected = null;
   let uidCounter = 0;
   const box = q('#page-box');
   const pageImg = q('#page-img');
 
-  async function openDoc(f) {
+  async function openDoc(f, batchList = null) {
     try {
       const info = await api(`/api/pdf/${f.id}/info`);
       doc = { id: f.id, name: info.name, pages: info.pages };
+      batchPids = batchList;
     } catch (e) { toast(e.message, true); return; }
     placements = [];
     selected = null;
     page = 0;
-    q('#place-title').textContent = doc.name;
+    q('#place-title').textContent = batchPids ? `Serie (${batchPids.length} PDF) · ${doc.name}` : doc.name;
     renderChips();
     q('#sign-place').hidden = false;
     loadPage();
@@ -407,7 +455,7 @@
     const n = placements.length;
     const btn = q('#place-apply');
     btn.disabled = n === 0;
-    btn.textContent = n > 1 ? `Applica (${n})` : 'Applica';
+    btn.textContent = batchPids ? `Applica a ${batchPids.length} PDF` : (n > 1 ? `Applica (${n})` : 'Applica');
   }
 
   q('#place-remove').onclick = () => {
@@ -420,7 +468,7 @@
   });
   q('#page-prev').onclick = () => { if (doc && page > 0) { page--; selected = null; loadPage(); } };
   q('#page-next').onclick = () => { if (doc && page < doc.pages - 1) { page++; selected = null; loadPage(); } };
-  q('#place-close').onclick = () => { q('#sign-place').hidden = true; doc = null; };
+  q('#place-close').onclick = () => { q('#sign-place').hidden = true; doc = null; batchPids = null; };
 
   let drag = null;
   window.addEventListener('pointermove', (e) => {
@@ -445,24 +493,54 @@
   window.addEventListener('pointerup', endDrag);
   window.addEventListener('pointercancel', endDrag);
 
-  /* ---------- applicazione ---------- */
+  /* ---------- applicazione singola e in serie ---------- */
   let result = null;
   q('#place-apply').onclick = async () => {
     const btn = q('#place-apply');
     btn.disabled = true;
     btn.textContent = 'Attendi…';
-    const body = { placements: placements.map((p) => ({ page: p.page, x: p.x, y: p.y, w: p.w, sig: p.sig })) };
+    const plBody = placements.map((p) => ({ page: p.page, x: p.x, y: p.y, w: p.w, sig: p.sig }));
     try {
-      result = await api(`/api/pdf/${doc.id}/sign`, { method: 'POST', body });
-      q('#sign-place').hidden = true;
-      doc = null;
-      q('#done-name').textContent = result.name;
-      q('#done-dir').textContent = `Salvato in ${result.dir}`;
-      const dl = q('#done-dl');
-      dl.href = `/api/pdf/${result.id}/download`;
-      dl.download = result.name;
-      q('#sign-done').hidden = false;
-      tree = null;      // il nuovo file va aggiunto all'albero
+      if (batchPids && batchPids.length > 0) {
+        const res = await api('/api/pdf/batch-sign', { method: 'POST', body: { pids: batchPids, placements: plBody } });
+        q('#sign-place').hidden = true;
+        doc = null;
+        batchPids = null;
+        selectedPids.clear();
+        batchMode = false;
+        syncBatchUi();
+        q('#done-title').textContent = `${res.items.length} PDF firmati in serie`;
+        q('#done-name').textContent = res.items.map((i) => i.name).join(', ');
+        q('#done-dir').textContent = 'Salvati nelle rispettive cartelle';
+        q('#done-open').hidden = true;
+        q('#done-dl').hidden = true;
+        const bl = q('#done-batch-list');
+        bl.hidden = false;
+        bl.replaceChildren();
+        for (const item of res.items) {
+          const a = el('a', 'btn', `Scarica ${item.name}`);
+          a.href = `/api/pdf/${item.id}/download`;
+          a.download = item.name;
+          bl.append(a);
+        }
+        q('#sign-done').hidden = false;
+        tree = null;
+      } else {
+        result = await api(`/api/pdf/${doc.id}/sign`, { method: 'POST', body: { placements: plBody } });
+        q('#sign-place').hidden = true;
+        doc = null;
+        q('#done-title').textContent = 'PDF firmato';
+        q('#done-name').textContent = result.name;
+        q('#done-dir').textContent = `Salvato in ${result.dir}`;
+        q('#done-open').hidden = false;
+        q('#done-dl').hidden = false;
+        q('#done-batch-list').hidden = true;
+        const dl = q('#done-dl');
+        dl.href = `/api/pdf/${result.id}/download`;
+        dl.download = result.name;
+        q('#sign-done').hidden = false;
+        tree = null;
+      }
     } catch (e) {
       toast(e.message, true);
       syncControls();

@@ -1,15 +1,16 @@
 <!doctype html>
-<html lang="it">
+<html lang="it" data-theme="dark" data-shape="rounded" data-size="md" data-deck-bg="default">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="theme-color" content="#1a1e23">
+  <meta name="mobile-web-app-capable" content="yes">
   <link rel="manifest" href="/static/manifest.webmanifest">
   <link rel="icon" href="/static/icon.svg">
   <title>DeskDeck</title>
-  <meta name="description" content="Controlla il tuo PC dal telefono: deck di app, touchpad, tastiera, musica, appunti e firma PDF.">
+  <meta name="description" content="Controlla il tuo PC dal telefono: deck di app, touchpad, musica, appunti, file, sistema e firma PDF.">
   <meta property="og:title" content="DeskDeck">
-  <meta property="og:description" content="Controlla il tuo PC dal telefono: deck di app, touchpad, tastiera, musica, appunti e firma PDF.">
+  <meta property="og:description" content="Controlla il tuo PC dal telefono: deck di app, touchpad, musica, appunti, file, sistema e firma PDF.">
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -25,181 +26,519 @@
 
   <div id="app" hidden>
     <header>
-      <div class="title"><h1 id="host">DeskDeck</h1><span id="conn" data-state="off" title="Connessione"></span></div>
+      <div class="title">
+        <h1 id="host">DeskDeck</h1>
+        <button id="conn-pill" type="button" data-state="off" title="Stato connessione">
+          <span id="conn" data-state="off"></span>
+          <span id="conn-label">Offline</span>
+        </button>
+        <button id="tray-btn" type="button" class="pill-btn" aria-label="Barra di sistema PC">Tray</button>
+      </div>
       <div class="head-actions">
         <button id="reorder-btn" class="deck-only" type="button">Riordina</button>
         <button id="edit-btn" class="deck-only" type="button">Scegli app</button>
+        <button id="settings-btn" type="button" aria-label="Impostazioni">⚙</button>
       </div>
     </header>
     <p id="notice" role="alert" hidden></p>
 
-    <main id="deck" class="view"></main>
+    <div id="views-wrap">
+      <!-- 1. DECK -->
+      <main id="deck" class="view"></main>
 
-    <main id="pad" class="view" hidden>
-      <div id="touch" role="application" aria-label="Touchpad">
-        <p>Muovi un dito per spostare il puntatore. Tocca per cliccare, due dita per scorrere e fare clic destro.</p>
-      </div>
-      <div id="pad-buttons">
-        <button type="button" data-btn="left">Sinistro</button>
-        <button type="button" data-btn="middle">Centrale</button>
-        <button type="button" data-btn="right">Destro</button>
-      </div>
-      <div id="pad-footer">
-        <button type="button" id="kbd-toggle" aria-expanded="false" aria-controls="kbd-panel">Tastiera</button>
-        <div id="pad-settings">
-          <label>Velocità <input id="speed" type="range" min="0.5" max="4" step="0.1" value="1.6"></label>
-          <label><input id="natural" type="checkbox" checked> Scorrimento naturale</label>
+      <!-- 2. TOUCHPAD / PRESENTAZIONE / TV / SCHERMI -->
+      <main id="pad" class="view" hidden>
+        <div id="pad-subbar" class="seg" role="group" aria-label="Modalità controllo">
+          <button type="button" data-padmode="touch" aria-pressed="true">Touchpad</button>
+          <button type="button" data-padmode="pres" aria-pressed="false">Presentazione</button>
+          <button type="button" data-padmode="tv" aria-pressed="false">Telecomando TV</button>
+          <button type="button" data-padmode="monitors" aria-pressed="false">Schermi</button>
         </div>
-      </div>
 
-      <section id="kbd-panel" hidden>
-        <div class="capture">
-          <input id="capture" type="text" autocomplete="off" autocapitalize="none" autocorrect="off"
-                 spellcheck="false" enterkeyhint="send" aria-label="Scrivi sul PC">
-          <span class="hint off-focus">Tocca qui per scrivere sul PC</span>
-          <span class="hint on-focus">Quello che scrivi arriva sul PC</span>
-        </div>
-        <div class="keys c4">
-          <button type="button" class="k" data-mod="ctrl">Ctrl</button>
-          <button type="button" class="k" data-mod="alt">Alt</button>
-          <button type="button" class="k" data-mod="shift">Maiusc</button>
-          <button type="button" class="k" data-mod="super">Super</button>
-        </div>
-        <div class="keys c4">
-          <button type="button" class="k" data-key="esc">Esc</button>
-          <button type="button" class="k" data-key="tab">Tab</button>
-          <button type="button" class="k" data-key="delete" data-repeat>Canc</button>
-          <button type="button" class="k" data-key="backspace" data-repeat aria-label="Cancella indietro">⌫</button>
-        </div>
-        <div class="keys c4">
-          <button type="button" class="k" data-key="home">Home</button>
-          <button type="button" class="k" data-key="up" data-repeat aria-label="Su">↑</button>
-          <button type="button" class="k" data-key="end">Fine</button>
-          <button type="button" class="k" data-key="pageup">Pag ↑</button>
-          <button type="button" class="k" data-key="left" data-repeat aria-label="Sinistra">←</button>
-          <button type="button" class="k" data-key="down" data-repeat aria-label="Giù">↓</button>
-          <button type="button" class="k" data-key="right" data-repeat aria-label="Destra">→</button>
-          <button type="button" class="k" data-key="pagedown">Pag ↓</button>
-        </div>
-        <div class="keys c4">
-          <button type="button" class="k wide" data-key="enter">Invio</button>
-          <button type="button" class="k" data-key="space">Spazio</button>
-          <button type="button" class="k" data-combo="ctrl+a">Seleziona tutto</button>
-        </div>
-        <div class="keys c4">
-          <button type="button" class="k" data-combo="ctrl+c">Copia</button>
-          <button type="button" class="k" data-combo="ctrl+x">Taglia</button>
-          <button type="button" class="k" data-combo="ctrl+v">Incolla</button>
-          <button type="button" class="k" data-combo="ctrl+z">Annulla</button>
-          <button type="button" class="k" data-combo="alt+tab">Alt+Tab</button>
-          <button type="button" class="k" data-combo="alt+f4">Chiudi finestra</button>
-          <button type="button" class="k" data-key="super">Menu Super</button>
-          <button type="button" class="k" data-combo="ctrl+alt+delete">Esci…</button>
-        </div>
-        <div class="keys c6">
-          <button type="button" class="k" data-key="volumedown" data-repeat>Vol −</button>
-          <button type="button" class="k" data-key="volumeup" data-repeat>Vol +</button>
-          <button type="button" class="k" data-key="mute">Muto</button>
-          <button type="button" class="k" data-key="prev" aria-label="Brano precedente">⏮</button>
-          <button type="button" class="k" data-key="playpause" aria-label="Play e pausa">⏯</button>
-          <button type="button" class="k" data-key="next" aria-label="Brano successivo">⏭</button>
-        </div>
-        <p id="layout-note"></p>
-      </section>
-    </main>
-
-    <main id="music" class="view" hidden>
-      <div id="m-bg"></div>
-      <div id="m-body" hidden>
-        <div id="m-art"><img id="m-art-img" alt="" hidden><span class="ph">♪</span></div>
-        <div id="m-info">
-          <div id="m-chips"></div>
-          <div id="m-meta"><h2 id="m-title"></h2><p id="m-artist"></p></div>
-          <div id="m-prog">
-            <span id="m-pos">0:00</span>
-            <input id="m-seek" type="range" min="0" max="1000" value="0" aria-label="Posizione nel brano">
-            <span id="m-len">0:00</span>
+        <div id="pad-mode-touch" class="pad-subview">
+          <div class="pad-touch-col">
+            <div id="touch" role="application" aria-label="Touchpad" data-testid="touchpad-area">
+              <p>1 dito: puntatore e clic · 2 dita: scorri e clic destro · Pizzico: zoom · 3 dita: cambia desktop</p>
+              <span id="gesture-badge" hidden></span>
+            </div>
+            <div id="pad-buttons">
+              <button type="button" data-btn="left">Sinistro</button>
+              <button type="button" data-btn="middle">Centrale</button>
+              <button type="button" data-btn="right">Destro</button>
+            </div>
+            <div id="pad-footer">
+              <button type="button" id="kbd-toggle" aria-expanded="false" aria-controls="kbd-panel">Tastiera</button>
+              <button type="button" id="air-toggle" class="pill-btn" aria-pressed="false">Air mouse</button>
+              <button type="button" id="qr-scan-btn" class="pill-btn">Scanner QR</button>
+              <div id="pad-settings">
+                <label>Velocità <input id="speed" type="range" min="0.5" max="4" step="0.1" value="1.6"></label>
+                <label><input id="natural" type="checkbox" checked> Scorrimento naturale</label>
+              </div>
+            </div>
+            <div id="gesture-quick" class="mini-bar" aria-label="Azioni rapide gesti">
+              <button type="button" class="mini" id="zoom-out-btn">Zoom −</button>
+              <button type="button" class="mini" id="zoom-in-btn">Zoom +</button>
+              <button type="button" class="mini" id="desk-prev-btn">‹ Desktop</button>
+              <button type="button" class="mini" id="desk-next-btn">Desktop ›</button>
+              <button type="button" class="mini" id="air-recenter-btn" hidden>Centra Air Mouse</button>
+            </div>
           </div>
-          <div id="m-controls">
-            <button type="button" id="m-shuffle" class="mbtn small" aria-label="Riproduzione casuale" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z"/></svg></button>
-            <button type="button" class="mbtn" data-mcmd="previous" aria-label="Brano precedente"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h2v12H6zM9.5 12l8.5 6V6z"/></svg></button>
-            <button type="button" id="m-play" class="mbtn big" aria-label="Play e pausa" data-playing="false"><span class="i-play"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg></span><span class="i-pause"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg></span></button>
-            <button type="button" class="mbtn" data-mcmd="next" aria-label="Brano successivo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg></button>
-            <button type="button" id="m-loop" class="mbtn small" aria-label="Ripetizione" aria-pressed="false" data-mode="None"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg><b class="one">1</b></button>
+
+          <section id="kbd-panel" hidden>
+            <div class="capture">
+              <input id="capture" type="text" autocomplete="off" autocapitalize="none" autocorrect="off"
+                     spellcheck="false" enterkeyhint="send" aria-label="Scrivi sul PC">
+              <span class="hint off-focus">Tocca qui per scrivere sul PC</span>
+              <span class="hint on-focus">Quello che scrivi arriva sul PC</span>
+            </div>
+            <div class="keys c4">
+              <button type="button" class="k" data-mod="ctrl">Ctrl</button>
+              <button type="button" class="k" data-mod="alt">Alt</button>
+              <button type="button" class="k" data-mod="shift">Maiusc</button>
+              <button type="button" class="k" data-mod="super">Super</button>
+            </div>
+            <div class="keys c4">
+              <button type="button" class="k" data-key="esc">Esc</button>
+              <button type="button" class="k" data-key="tab">Tab</button>
+              <button type="button" class="k" data-key="delete" data-repeat>Canc</button>
+              <button type="button" class="k" data-key="backspace" data-repeat aria-label="Cancella indietro">⌫</button>
+            </div>
+            <div class="keys c4">
+              <button type="button" class="k" data-key="home">Home</button>
+              <button type="button" class="k" data-key="up" data-repeat aria-label="Su">↑</button>
+              <button type="button" class="k" data-key="end">Fine</button>
+              <button type="button" class="k" data-key="pageup">Pag ↑</button>
+              <button type="button" class="k" data-key="left" data-repeat aria-label="Sinistra">←</button>
+              <button type="button" class="k" data-key="down" data-repeat aria-label="Giù">↓</button>
+              <button type="button" class="k" data-key="right" data-repeat aria-label="Destra">→</button>
+              <button type="button" class="k" data-key="pagedown">Pag ↓</button>
+            </div>
+            <div class="keys c4">
+              <button type="button" class="k wide" data-key="enter">Invio</button>
+              <button type="button" class="k" data-key="space">Spazio</button>
+              <button type="button" class="k" data-combo="ctrl+a">Seleziona tutto</button>
+            </div>
+            <div class="keys c4">
+              <button type="button" class="k" data-combo="ctrl+c">Copia</button>
+              <button type="button" class="k" data-combo="ctrl+x">Taglia</button>
+              <button type="button" class="k" data-combo="ctrl+v">Incolla</button>
+              <button type="button" class="k" data-combo="ctrl+z">Annulla</button>
+              <button type="button" class="k" data-combo="alt+tab">Alt+Tab</button>
+              <button type="button" class="k" data-combo="alt+f4">Chiudi finestra</button>
+              <button type="button" class="k" data-key="super">Menu Super</button>
+              <button type="button" class="k" data-combo="ctrl+alt+delete">Esci…</button>
+            </div>
+            <div class="keys c6">
+              <button type="button" class="k" data-key="volumedown" data-repeat>Vol −</button>
+              <button type="button" class="k" data-key="volumeup" data-repeat>Vol +</button>
+              <button type="button" class="k" data-key="mute">Muto</button>
+              <button type="button" class="k" data-key="prev" aria-label="Brano precedente">⏮</button>
+              <button type="button" class="k" data-key="playpause" aria-label="Play e pausa">⏯</button>
+              <button type="button" class="k" data-key="next" aria-label="Brano successivo">⏭</button>
+            </div>
+            <p id="layout-note"></p>
+          </section>
+        </div>
+
+        <!-- Presentazione (24) -->
+        <div id="pad-mode-pres" class="pad-subview" hidden>
+          <div class="pres-top card">
+            <div>
+              <span class="muted small-lbl">Diapositiva</span>
+              <strong id="pres-slide" class="big-num">1</strong>
+            </div>
+            <div class="pres-timer-box">
+              <span class="muted small-lbl">Timer presentazione</span>
+              <strong id="pres-timer" class="big-num">00:00</strong>
+            </div>
+            <div class="pres-timer-btns">
+              <button type="button" id="pres-timer-toggle" class="mini">Avvia</button>
+              <button type="button" id="pres-timer-reset" class="mini">Azzera</button>
+            </div>
           </div>
-          <div id="m-vol">
-            <button type="button" id="m-mute" class="mbtn small" aria-label="Muto" data-muted="false"><span class="i-on"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02z"/></svg></span><span class="i-off"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51A8.8 8.8 0 0021 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06a8.99 8.99 0 003.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"/></svg></span></button>
-            <input id="m-volume" type="range" min="0" max="100" value="50" aria-label="Volume del PC">
-            <span id="m-volpct">50</span>
+          <div id="laser-pad" role="application" aria-label="Puntatore laser" data-testid="laser-pad">
+            <p>Tieni premuto o trascina per muovere il puntatore laser sul PC</p>
+            <span id="laser-dot" hidden></span>
+          </div>
+          <div class="pres-actions">
+            <button type="button" id="pres-prev" class="big-btn">‹ Precedente</button>
+            <button type="button" id="pres-next" class="big-btn primary">Successiva ›</button>
+          </div>
+          <div class="pres-tools">
+            <button type="button" id="pres-black" class="k" aria-pressed="false">Schermo nero</button>
+            <button type="button" id="pres-laser-toggle" class="k" aria-pressed="false">Laser fisso</button>
           </div>
         </div>
-      </div>
-      <div id="m-empty">
-        <span class="note">♪</span>
-        <p>Cerco i lettori multimediali…</p>
-        <span>Avvia della musica in Spotify, Firefox, VLC, Elisa… e comparirà qui.</span>
-      </div>
-    </main>
 
-    <main id="clip" class="view" hidden>
-      <div id="clip-bar">
-        <div class="seg" role="group" aria-label="Azione al tocco">
-          <button type="button" data-mode="paste" aria-pressed="true">Incolla</button>
-          <button type="button" data-mode="terminal" aria-pressed="false">Terminale</button>
-          <button type="button" data-mode="copy" aria-pressed="false">Solo copia</button>
+        <!-- Telecomando TV (26) -->
+        <div id="pad-mode-tv" class="pad-subview" hidden>
+          <div class="seg" role="group" aria-label="Profilo telecomando">
+            <button type="button" data-tvprofile="vlc" aria-pressed="true">VLC</button>
+            <button type="button" data-tvprofile="youtube" aria-pressed="false">YouTube</button>
+            <button type="button" data-tvprofile="netflix" aria-pressed="false">Netflix</button>
+          </div>
+          <div class="tv-dpad">
+            <span></span>
+            <button type="button" class="k" data-tv="up" aria-label="Su">↑</button>
+            <span></span>
+            <button type="button" class="k" data-tv="left" aria-label="Sinistra">←</button>
+            <button type="button" class="k primary" data-tv="ok">OK</button>
+            <button type="button" class="k" data-tv="right" aria-label="Destra">→</button>
+            <span></span>
+            <button type="button" class="k" data-tv="down" aria-label="Giù">↓</button>
+            <span></span>
+          </div>
+          <div class="keys c3">
+            <button type="button" class="k" data-tv="back">Indietro</button>
+            <button type="button" class="k" data-tv="playpause">Play / Pausa</button>
+            <button type="button" class="k" data-tv="home">Home</button>
+            <button type="button" class="k" data-tv="rw10">−10s</button>
+            <button type="button" class="k" data-tv="mute">Muto</button>
+            <button type="button" class="k" data-tv="ff10">+10s</button>
+            <button type="button" class="k" data-tv="subs">Sottotitoli</button>
+            <button type="button" class="k" data-tv="fullscreen">Schermo intero</button>
+            <button type="button" class="k" data-tv="skip">Salta intro</button>
+          </div>
         </div>
-        <button type="button" id="clip-clear">Svuota</button>
-      </div>
-      <div id="clip-list"></div>
-      <p id="clip-note"></p>
-    </main>
 
-    <main id="sign" class="view" hidden>
-      <div class="seg" role="group" aria-label="Sezione firma">
-        <button type="button" data-signtab="sigs" aria-pressed="true">Le mie firme</button>
-        <button type="button" data-signtab="pdf" aria-pressed="false">Firma un PDF</button>
-      </div>
-
-      <section id="sig-manage">
-        <div id="sig-list"></div>
-        <button type="button" id="sig-new" class="primary">Nuova firma</button>
-      </section>
-
-      <section id="sig-draw" hidden>
-        <input id="sig-name" type="text" maxlength="40" placeholder="Nome della firma" aria-label="Nome della firma">
-        <div id="sig-pad">
-          <canvas id="sig-canvas" aria-label="Area per disegnare la firma"></canvas>
-          <span class="sig-line"></span>
+        <!-- Mappa monitor (23) -->
+        <div id="pad-mode-monitors" class="pad-subview" hidden>
+          <div class="card">
+            <p class="muted" style="margin:0 0 10px">Tocca qualsiasi punto di uno schermo per spostare lì il puntatore del PC.</p>
+            <div id="monitor-map" data-testid="monitor-map"></div>
+          </div>
+          <div class="card">
+            <h3 class="card-title">Disposizione schermi</h3>
+            <div class="seg wrap-seg" role="group" aria-label="Modalità schermi">
+              <button type="button" data-dmode="extend" aria-pressed="true">Estendi</button>
+              <button type="button" data-dmode="duplicate" aria-pressed="false">Duplica</button>
+              <button type="button" data-dmode="primary" aria-pressed="false">Solo 1</button>
+              <button type="button" data-dmode="secondary" aria-pressed="false">Solo 2</button>
+            </div>
+          </div>
         </div>
-        <div class="actions">
-          <button type="button" id="sig-cancel">Annulla</button>
-          <button type="button" id="sig-clear">Cancella</button>
-          <button type="button" id="sig-save" class="primary">Salva</button>
-        </div>
-      </section>
+      </main>
 
-      <section id="sig-apply" hidden>
-        <input id="pdf-search" type="search" placeholder="Cerca un PDF per nome" aria-label="Cerca un PDF">
-        <div id="pdf-tree"></div>
-        <div class="actions">
-          <button type="button" id="pdf-refresh">Aggiorna elenco</button>
+      <!-- 3. MUSICA & VIDEO -->
+      <main id="music" class="view" hidden>
+        <div id="m-bg"></div>
+        <div id="m-body" hidden>
+          <div id="m-art"><img id="m-art-img" alt="" hidden><span class="ph">♪</span></div>
+          <div id="m-info">
+            <div id="m-chips"></div>
+            <div id="m-meta"><h2 id="m-title"></h2><p id="m-artist"></p></div>
+            <div id="m-prog">
+              <span id="m-pos">0:00</span>
+              <input id="m-seek" type="range" min="0" max="1000" value="0" aria-label="Posizione nel brano">
+              <span id="m-len">0:00</span>
+            </div>
+            <div id="m-controls">
+              <button type="button" id="m-shuffle" class="mbtn small" aria-label="Riproduzione casuale" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z"/></svg></button>
+              <button type="button" class="mbtn" data-mcmd="previous" aria-label="Brano precedente"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h2v12H6zM9.5 12l8.5 6V6z"/></svg></button>
+              <button type="button" id="m-play" class="mbtn big" aria-label="Play e pausa" data-playing="false"><span class="i-play"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg></span><span class="i-pause"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg></span></button>
+              <button type="button" class="mbtn" data-mcmd="next" aria-label="Brano successivo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg></button>
+              <button type="button" id="m-loop" class="mbtn small" aria-label="Ripetizione" aria-pressed="false" data-mode="None"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg><b class="one">1</b></button>
+            </div>
+
+            <!-- Controlli video (87) -->
+            <div id="m-video-tools" class="mini-bar" aria-label="Controlli video">
+              <button type="button" class="mini" id="m-rw10">−10s</button>
+              <button type="button" class="mini" id="m-ff10">+10s</button>
+              <button type="button" class="mini" id="m-rate">1x</button>
+              <button type="button" class="mini" id="m-subs" aria-pressed="false">Sottotitoli</button>
+              <button type="button" class="mini" id="m-fs" aria-pressed="false">Schermo intero</button>
+            </div>
+
+            <div id="m-vol">
+              <button type="button" id="m-mute" class="mbtn small" aria-label="Muto" data-muted="false"><span class="i-on"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02z"/></svg></span><span class="i-off"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51A8.8 8.8 0 0021 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06a8.99 8.99 0 003.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"/></svg></span></button>
+              <input id="m-volume" type="range" min="0" max="100" value="50" aria-label="Volume del PC">
+              <span id="m-volpct">50</span>
+            </div>
+
+            <!-- Uscita audio (82) e controlli schermata di blocco (88) -->
+            <div id="m-extras">
+              <div class="seg" role="group" aria-label="Uscita audio">
+                <button type="button" data-sink="headphones" aria-pressed="true">Cuffie</button>
+                <button type="button" data-sink="speakers" aria-pressed="false">Casse</button>
+                <button type="button" data-sink="hdmi" aria-pressed="false">HDMI</button>
+              </div>
+              <button type="button" id="m-lockscreen" class="mini" aria-pressed="false">Schermata di blocco</button>
+            </div>
+          </div>
         </div>
-      </section>
-    </main>
+        <div id="m-empty">
+          <span class="note">♪</span>
+          <p>Cerco i lettori multimediali…</p>
+          <span>Avvia della musica in Spotify, Firefox, VLC, Elisa… e comparirà qui.</span>
+        </div>
+      </main>
+
+      <!-- 4. APPUNTI & LINK -->
+      <main id="clip" class="view" hidden>
+        <div class="clip-send-box card">
+          <div class="inline-row">
+            <input id="clip-input" type="text" placeholder="Scrivi o incolla testo o link per il PC" aria-label="Testo da inviare al PC">
+            <button type="button" id="clip-send-btn" class="primary">Invia</button>
+          </div>
+          <div class="mini-bar">
+            <button type="button" id="clip-paste-phone" class="mini">Incolla dal telefono</button>
+            <label class="mini file-lbl">Invia immagine<input id="clip-img-input" type="file" accept="image/*" hidden></label>
+            <button type="button" id="clip-open-url" class="mini">Apri link sul PC</button>
+          </div>
+        </div>
+        <div id="clip-bar">
+          <div class="seg" role="group" aria-label="Azione al tocco">
+            <button type="button" data-mode="paste" aria-pressed="true">Incolla</button>
+            <button type="button" data-mode="terminal" aria-pressed="false">Terminale</button>
+            <button type="button" data-mode="copy" aria-pressed="false">Solo copia</button>
+          </div>
+          <button type="button" id="clip-clear">Svuota</button>
+        </div>
+        <div id="clip-list"></div>
+        <p id="clip-note"></p>
+      </main>
+
+      <!-- 5. FILE EXPLORER (49-58) -->
+      <main id="files" class="view" hidden>
+        <div class="files-top">
+          <input id="file-search" type="search" placeholder="Cerca qualsiasi file sul PC…" aria-label="Cerca file sul PC">
+          <div class="files-toolbar">
+            <button type="button" id="file-up" class="mini">↑ Su</button>
+            <span id="file-path" class="path-crumb">~</span>
+            <button type="button" id="file-pin-folder" class="mini">Aggiungi al Deck</button>
+            <button type="button" id="file-mkdir" class="mini">+ Cartella</button>
+            <label class="mini primary-mini file-lbl">Invia file<input id="file-upload-input" type="file" multiple hidden></label>
+          </div>
+        </div>
+        <div id="file-list"></div>
+      </main>
+
+      <!-- 6. FIRMA & FIRMA IN SERIE (77) -->
+      <main id="sign" class="view" hidden>
+        <div class="sign-top-bar">
+          <div class="seg" role="group" aria-label="Sezione firma">
+            <button type="button" data-signtab="sigs" aria-pressed="true">Le mie firme</button>
+            <button type="button" data-signtab="pdf" aria-pressed="false">Firma un PDF</button>
+          </div>
+          <button type="button" id="batch-toggle" class="mini" aria-pressed="false" hidden>Firma in serie</button>
+        </div>
+
+        <section id="sig-manage">
+          <div id="sig-list"></div>
+          <button type="button" id="sig-new" class="primary">Nuova firma</button>
+        </section>
+
+        <section id="sig-draw" hidden>
+          <input id="sig-name" type="text" maxlength="40" placeholder="Nome della firma" aria-label="Nome della firma">
+          <div id="sig-pad">
+            <canvas id="sig-canvas" aria-label="Area per disegnare la firma"></canvas>
+            <span class="sig-line"></span>
+          </div>
+          <div class="actions">
+            <button type="button" id="sig-cancel">Annulla</button>
+            <button type="button" id="sig-clear">Cancella</button>
+            <button type="button" id="sig-save" class="primary">Salva</button>
+          </div>
+        </section>
+
+        <section id="sig-apply" hidden>
+          <input id="pdf-search" type="search" placeholder="Cerca un PDF per nome" aria-label="Cerca un PDF">
+          <div id="pdf-tree"></div>
+          <div class="actions">
+            <button type="button" id="pdf-refresh">Aggiorna elenco</button>
+            <button type="button" id="batch-start" class="primary" hidden disabled>Firma selezionati (0)</button>
+          </div>
+        </section>
+      </main>
+
+      <!-- 7. SISTEMA PC (94, 96-102, 111, 112, 117) -->
+      <main id="sys" class="view" hidden>
+        <div class="sys-grid">
+          <section class="card">
+            <h2 class="card-title">Schermo e Profilo</h2>
+            <label class="slider-row">
+              <span>Luminosità <strong id="sys-bright-val">80%</strong></span>
+              <input id="sys-bright" type="range" min="5" max="100" value="80" aria-label="Luminosità schermo">
+            </label>
+            <div class="toggle-grid">
+              <button type="button" class="tog-btn" id="sys-dnd" aria-pressed="false">Non disturbare</button>
+              <button type="button" class="tog-btn" id="sys-night" aria-pressed="false">Luce notturna</button>
+              <button type="button" class="tog-btn" id="sys-pctheme" aria-pressed="false">Tema PC chiaro</button>
+              <button type="button" class="tog-btn" id="sys-micmute" aria-pressed="false">Mic PC muto</button>
+            </div>
+            <p class="muted small-lbl">Profilo energetico</p>
+            <div class="seg" role="group" aria-label="Profilo energetico">
+              <button type="button" data-powerprof="power-saver" aria-pressed="false">Risparmio</button>
+              <button type="button" data-powerprof="balanced" aria-pressed="true">Bilanciato</button>
+              <button type="button" data-powerprof="performance" aria-pressed="false">Prestazioni</button>
+            </div>
+            <p class="muted small-lbl">Configurazione schermi</p>
+            <div class="seg wrap-seg" role="group" aria-label="Configurazione schermi">
+              <button type="button" data-sysdmode="extend" aria-pressed="true">Estendi</button>
+              <button type="button" data-sysdmode="duplicate" aria-pressed="false">Duplica</button>
+              <button type="button" data-sysdmode="primary" aria-pressed="false">Solo 1</button>
+              <button type="button" data-sysdmode="secondary" aria-pressed="false">Solo 2</button>
+            </div>
+          </section>
+
+          <section class="card">
+            <h2 class="card-title">Desktop Virtuali e Finestre</h2>
+            <div id="sys-desktops" class="mini-bar"></div>
+            <div class="mini-bar" style="margin-top:8px">
+              <button type="button" id="sys-overview" class="mini" aria-pressed="false">Panoramica</button>
+              <button type="button" id="sys-showdesk" class="mini" aria-pressed="false">Mostra desktop</button>
+              <button type="button" id="sys-close-all" class="mini danger">Chiudi tutte</button>
+            </div>
+            <div id="sys-windows" class="stack-list"></div>
+          </section>
+
+          <section class="card">
+            <h2 class="card-title">Rete e Dispositivi</h2>
+            <div class="net-block">
+              <div class="net-head"><strong>Wi-Fi</strong><button type="button" id="sys-wifi-tog" class="mini" aria-pressed="true">Attivo</button></div>
+              <div id="sys-wifi-list" class="stack-list"></div>
+            </div>
+            <div class="net-block">
+              <div class="net-head"><strong>VPN</strong><span id="sys-vpn-status" class="muted small-lbl">Disconnessa</span></div>
+              <div id="sys-vpn-list" class="stack-list"></div>
+            </div>
+            <div class="net-block">
+              <div class="net-head"><strong>Bluetooth</strong><button type="button" id="sys-bt-tog" class="mini" aria-pressed="true">Attivo</button></div>
+              <div id="sys-bt-list" class="stack-list"></div>
+            </div>
+          </section>
+
+          <section class="card">
+            <h2 class="card-title">Webcam e Microfono dal Telefono</h2>
+            <p class="muted small-lbl">Usa fotocamera e microfono del telefono come sorgenti per il PC (richiede HTTPS).</p>
+            <div class="mini-bar">
+              <button type="button" id="cam-stream-btn" class="mini" aria-pressed="false">Avvia Webcam</button>
+              <button type="button" id="mic-stream-btn" class="mini" aria-pressed="false">Avvia Microfono</button>
+            </div>
+            <video id="cam-preview" autoplay playsinline muted hidden></video>
+            <div id="mic-meter-wrap" hidden>
+              <span class="small-lbl muted">Livello microfono</span>
+              <div class="meter-track"><div id="mic-meter-bar"></div></div>
+            </div>
+            <p id="remote-av-status" class="muted small-lbl"></p>
+          </section>
+
+          <section class="card">
+            <h2 class="card-title">Stampanti e Coda</h2>
+            <div id="sys-printers" class="stack-list"></div>
+            <h3 class="small-lbl muted" style="margin:10px 0 4px">Coda di stampa</h3>
+            <div id="sys-jobs" class="stack-list"></div>
+          </section>
+
+          <section class="card">
+            <h2 class="card-title">Alimentazione e Sessione</h2>
+            <div class="power-grid">
+              <button type="button" class="k" data-power="lock">Blocca</button>
+              <button type="button" class="k" data-power="suspend">Sospendi</button>
+              <button type="button" class="k" data-power="reboot">Riavvia</button>
+              <button type="button" class="k" data-power="logout">Esci</button>
+              <button type="button" class="k danger wide" data-power="shutdown">Spegni PC</button>
+            </div>
+          </section>
+        </div>
+      </main>
+
+      <!-- 8. IMPOSTAZIONI & ASPETTO (19, 154, 160, 161) -->
+      <main id="settings" class="view" hidden>
+        <div class="sys-grid">
+          <section class="card">
+            <h2 class="card-title">Aspetto e Tema</h2>
+            <p class="muted small-lbl">Tema app</p>
+            <div class="seg" role="group" aria-label="Tema applicazione">
+              <button type="button" data-apptheme="dark" aria-pressed="true">Scuro</button>
+              <button type="button" data-apptheme="light" aria-pressed="false">Chiaro</button>
+              <button type="button" data-apptheme="auto" aria-pressed="false">Auto</button>
+            </div>
+            <p class="muted small-lbl">Colore di accento</p>
+            <div id="accent-swatches" class="swatch-row">
+              <button type="button" class="swatch" data-accent="#6d8dff" aria-label="Blu" style="background:#6d8dff"></button>
+              <button type="button" class="swatch" data-accent="#34d399" aria-label="Smeraldo" style="background:#34d399"></button>
+              <button type="button" class="swatch" data-accent="#f59e0b" aria-label="Ambra" style="background:#f59e0b"></button>
+              <button type="button" class="swatch" data-accent="#f472b6" aria-label="Rosa" style="background:#f472b6"></button>
+              <button type="button" class="swatch" data-accent="#fb7185" aria-label="Corallo" style="background:#fb7185"></button>
+              <button type="button" class="swatch" data-accent="#38bdf8" aria-label="Ciano" style="background:#38bdf8"></button>
+            </div>
+            <p class="muted small-lbl">Forma tasti del Deck</p>
+            <div class="seg" role="group" aria-label="Forma tasti">
+              <button type="button" data-shape="rounded" aria-pressed="true">Arrotondati</button>
+              <button type="button" data-shape="square" aria-pressed="false">Quadrati</button>
+              <button type="button" data-shape="pill" aria-pressed="false">Rotondi</button>
+            </div>
+            <p class="muted small-lbl">Dimensione tasti del Deck</p>
+            <div class="seg" role="group" aria-label="Dimensione tasti">
+              <button type="button" data-tilesize="sm" aria-pressed="false">Piccoli</button>
+              <button type="button" data-tilesize="md" aria-pressed="true">Medi</button>
+              <button type="button" data-tilesize="lg" aria-pressed="false">Grandi</button>
+            </div>
+            <p class="muted small-lbl">Sfondo del Deck</p>
+            <div class="seg wrap-seg" role="group" aria-label="Sfondo del Deck">
+              <button type="button" data-deckbg="default" aria-pressed="true">Predefinito</button>
+              <button type="button" data-deckbg="gradient" aria-pressed="false">Sfumato</button>
+              <button type="button" data-deckbg="grid" aria-pressed="false">Griglia</button>
+              <button type="button" data-deckbg="minimal" aria-pressed="false">Minimal</button>
+            </div>
+          </section>
+
+          <section class="card">
+            <h2 class="card-title">Configurazione PC</h2>
+            <form id="pc-settings-form" class="form-stack">
+              <label>Nome del PC<input id="set-host" type="text" maxlength="40"></label>
+              <label>Porta server<input id="set-port" type="number" min="1024" max="65535"></label>
+              <label>Cartelle PDF<input id="set-roots" type="text"></label>
+              <label>App per i PDF
+                <select id="set-pdfapp">
+                  <option value="pdfcraft">PDFCraft</option>
+                  <option value="okular">Okular</option>
+                  <option value="evince">Evince</option>
+                  <option value="default">Predefinita di sistema</option>
+                </select>
+              </label>
+              <label>Layout tastiera
+                <select id="set-layout">
+                  <option value="it">Italiano (IT)</option>
+                  <option value="us">Inglese (US)</option>
+                  <option value="de">Tedesco (DE)</option>
+                  <option value="fr">Francese (FR)</option>
+                  <option value="es">Spagnolo (ES)</option>
+                </select>
+              </label>
+              <button type="submit" class="primary">Salva impostazioni PC</button>
+            </form>
+          </section>
+
+          <section class="card">
+            <h2 class="card-title">Abbinamento e Assistente</h2>
+            <div class="form-stack">
+              <button type="button" id="show-pair-qr" class="k">Mostra QR code abbinamento</button>
+              <button type="button" id="rerun-wizard" class="k">Apri configurazione guidata</button>
+              <button type="button" id="settings-logout" class="k danger">Scollega questo telefono</button>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
 
     <nav aria-label="Sezioni">
       <button type="button" data-view="deck" class="on" aria-current="page">Deck</button>
       <button type="button" data-view="pad">Touchpad</button>
       <button type="button" data-view="music">Musica</button>
       <button type="button" data-view="clip">Appunti</button>
+      <button type="button" data-view="files">File</button>
       <button type="button" data-view="sign">Firma</button>
+      <button type="button" data-view="sys">Sistema</button>
     </nav>
   </div>
 
+  <!-- Picker app -->
   <section id="picker" hidden>
     <header>
       <button id="picker-close" type="button">Fatto</button>
-      <input id="search" type="search" placeholder="Cerca tra le app installate" aria-label="Cerca">
+      <input id="search" type="search" placeholder="Cerca tra app, interruttori e cartelle" aria-label="Cerca">
     </header>
     <div id="picker-list"></div>
     <footer>
@@ -208,6 +547,7 @@
     </footer>
   </section>
 
+  <!-- Posizionamento firma PDF -->
   <section id="sign-place" hidden>
     <header>
       <button type="button" id="place-close">Chiudi</button>
@@ -222,7 +562,7 @@
     </div>
     <div id="sig-chips" aria-label="Aggiungi una firma alla pagina"></div>
     <div id="page-scroll">
-      <div id="page-box" class="loading">
+      <div id="page-box">
         <img id="page-img" alt="Pagina del PDF" draggable="false">
       </div>
     </div>
@@ -230,9 +570,10 @@
 
   <section id="sign-done" hidden>
     <div class="sheet">
-      <h2>PDF firmato</h2>
+      <h2 id="done-title">PDF firmato</h2>
       <p id="done-name"></p>
       <p id="done-dir"></p>
+      <div id="done-batch-list" class="stack-list" hidden></div>
       <div class="actions">
         <button type="button" id="done-open" class="primary">Apri sul PC</button>
         <a id="done-dl" class="btn" href="#">Scarica sul telefono</a>
@@ -241,10 +582,146 @@
     </div>
   </section>
 
+  <!-- Modal Conferma azioni pericolose (7, 57, 94) -->
+  <section id="confirm-modal" class="modal-backdrop" hidden>
+    <div class="sheet" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
+      <h2 id="confirm-title">Conferma azione</h2>
+      <p id="confirm-msg"></p>
+      <div class="actions">
+        <button type="button" id="confirm-cancel">Annulla</button>
+        <button type="button" id="confirm-ok" class="danger primary">Conferma</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Modal Input testuale (crea cartella, rinomina, sposta) -->
+  <section id="prompt-modal" class="modal-backdrop" hidden>
+    <form id="prompt-form" class="sheet" role="dialog" aria-modal="true" aria-labelledby="prompt-title">
+      <h2 id="prompt-title">Inserisci valore</h2>
+      <p id="prompt-msg" hidden></p>
+      <input id="prompt-input" type="text" required aria-label="Valore">
+      <div class="actions">
+        <button type="button" id="prompt-cancel">Annulla</button>
+        <button type="submit" id="prompt-ok" class="primary">Conferma</button>
+      </div>
+    </form>
+  </section>
+
+  <!-- Modal Azioni tasto Deck (9, 11) -->
+  <section id="app-actions-modal" class="modal-backdrop" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="app-act-title">
+      <h2 id="app-act-title">App</h2>
+      <div class="form-stack">
+        <button type="button" id="app-act-focus" class="primary">Porta in primo piano</button>
+        <button type="button" id="app-act-close" class="k">Chiudi app</button>
+        <button type="button" id="app-act-kill" class="k danger">Forza chiusura</button>
+        <button type="button" id="app-act-unpin" class="k">Rimuovi dal deck</button>
+        <button type="button" id="app-act-cancel" class="k">Annulla</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Modal QR Code (46, 56, 168) -->
+  <section id="qr-modal" class="modal-backdrop" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="qr-title">
+      <h2 id="qr-title">Codice QR</h2>
+      <div id="qr-box" class="qr-box"></div>
+      <p id="qr-text" class="muted" style="word-break:break-all"></p>
+      <div class="actions">
+        <button type="button" id="qr-copy" class="k">Copia testo/link</button>
+        <button type="button" id="qr-close" class="primary">Chiudi</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Modal Scanner QR / Barcode (163) -->
+  <section id="scanner-modal" class="modal-backdrop" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="scanner-title">
+      <h2 id="scanner-title">Scanner QR e codici a barre</h2>
+      <video id="scanner-video" autoplay playsinline muted hidden></video>
+      <p id="scanner-status" class="muted">Inquadra un codice o inserisci/incolla il valore da digitare sul PC.</p>
+      <input id="scanner-manual" type="text" placeholder="Codice rilevato o manuale…" aria-label="Codice da digitare">
+      <label class="inline-check"><input id="scanner-enter" type="checkbox" checked> Premi Invio dopo la scansione</label>
+      <div class="actions">
+        <button type="button" id="scanner-close">Chiudi</button>
+        <button type="button" id="scanner-send" class="primary">Digita sul PC</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Modal Anteprima e gestione File (50, 53, 56, 57) -->
+  <section id="file-preview-modal" class="modal-backdrop" hidden>
+    <div class="sheet wide-sheet" role="dialog" aria-modal="true" aria-labelledby="fp-title">
+      <h2 id="fp-title">Anteprima file</h2>
+      <p id="fp-meta" class="muted"></p>
+      <div id="fp-body" class="fp-body"></div>
+      <div class="actions wrap-actions">
+        <a id="fp-dl" class="btn primary" href="#">Scarica</a>
+        <button type="button" id="fp-share">Link temporaneo</button>
+        <button type="button" id="fp-rename">Rinomina</button>
+        <button type="button" id="fp-move">Sposta</button>
+        <button type="button" id="fp-delete" class="danger">Elimina</button>
+        <button type="button" id="fp-close">Chiudi</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Modal Barra di sistema / Tray (168) -->
+  <section id="tray-modal" class="modal-backdrop" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="tray-title">
+      <h2 id="tray-title">Barra di sistema PC</h2>
+      <p id="tray-status-text" class="muted">Stato: Attivo</p>
+      <p id="tray-last-event" class="small-lbl muted"></p>
+      <div class="form-stack">
+        <button type="button" id="tray-pause-btn" class="k">Metti in pausa controllo</button>
+        <button type="button" id="tray-qr-btn" class="k">Mostra QR abbinamento</button>
+        <button type="button" id="tray-exit-btn" class="k danger">Scollega e chiudi sessione</button>
+        <button type="button" id="tray-close-btn" class="primary">Chiudi</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Configurazione guidata primo avvio (161) -->
+  <section id="wizard-modal" class="modal-backdrop" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="wiz-title">
+      <h2 id="wiz-title">Benvenuto in DeskDeck</h2>
+      <div id="wiz-step-1" class="wiz-step">
+        <p>Configuriamo rapidamente il collegamento tra il telefono e il tuo PC.</p>
+        <label>Nome del PC<input id="wiz-host" type="text" value="DeskDeck-PC"></label>
+        <label>Layout tastiera
+          <select id="wiz-layout">
+            <option value="it">Italiano (IT)</option>
+            <option value="us">Inglese (US)</option>
+            <option value="de">Tedesco (DE)</option>
+            <option value="fr">Francese (FR)</option>
+            <option value="es">Spagnolo (ES)</option>
+          </select>
+        </label>
+      </div>
+      <div id="wiz-step-2" class="wiz-step" hidden>
+        <p>Scegli la cartella principale dei PDF e il tema iniziale.</p>
+        <label>Cartelle PDF<input id="wiz-roots" type="text" value="~/Documenti:~/Scaricati"></label>
+        <div class="seg" role="group" aria-label="Tema iniziale">
+          <button type="button" data-wiztheme="dark" aria-pressed="true">Tema Scuro</button>
+          <button type="button" data-wiztheme="light" aria-pressed="false">Tema Chiaro</button>
+        </div>
+      </div>
+      <div id="wiz-step-3" class="wiz-step" hidden>
+        <p>Tutto pronto! Puoi scorrere lateralmente tra Deck, Touchpad, Musica, Appunti, File, Firma e Sistema.</p>
+      </div>
+      <div class="actions">
+        <button type="button" id="wiz-skip">Salta</button>
+        <button type="button" id="wiz-next" class="primary">Avanti</button>
+      </div>
+    </div>
+  </section>
+
   <div id="toast" role="status"></div>
   <script src="/static/app.js"></script>
   <script src="/static/input.js"></script>
   <script src="/static/music.js"></script>
+  <script src="/static/files.js"></script>
   <script src="/static/sign.js"></script>
+  <script src="/static/system.js"></script>
 </body>
 </html>

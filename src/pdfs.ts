@@ -339,6 +339,16 @@ export class PdfStore {
     };
   }
 
+  async batchSignPdf(pids: string[], placements: PdfPlacementInput[], getPng: (sid: string) => Buffer) {
+    await this.ensureReady();
+    const results = [];
+    for (const pid of pids) {
+      const res = await this.signPdf(pid, placements, getPng);
+      results.push(res);
+    }
+    return results;
+  }
+
   async getDownload(pid: string): Promise<{ name: string; bytes: Uint8Array } | null> {
     await this.ensureReady();
     const f = this.files.get(pid);

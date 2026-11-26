@@ -1,5 +1,5 @@
 'use strict';
-/* Sezione Musica: player in tempo reale (stato ricevuto dal PC tramite WebSocket). */
+/* Sezione Musica e Video: player in tempo reale, uscita audio, controlli video e schermata di blocco. */
 (() => {
   const q = (s) => document.querySelector(s);
   const fmt = (s) => {
@@ -20,8 +20,60 @@
   let lastArt = undefined;
   let volTimer = 0;
   let volHold = 0;
+  let lockActive = false;
+  let lockAudio = null;
 
-  document.addEventListener('media', (e) => { st = e.detail; recv = performance.now(); render(); });
+  document.addEventListener('media', (e) => {
+    st = e.detail;
+    recv = performance.now();
+    render();
+    syncMediaSession();
+  });
+
+  /* ---------- controlli schermata di blocco (88) ---------- */
+  function createSilentAudio() {
+    if (lockAudio) return lockAudio;
+    // Tiny valid silent WAV data URI to keep MediaSession active on mobile lock screen
+    const silentWav = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+    const a = new Audio(silentWav);
+    a.loop = true;
+    a.volume = 0.01;
+    lockAudio = a;
+    return a;
+  }
+
+  function syncMediaSession() {
+    if (!lockActive || !('mediaSession' in navigator) || !st || !st.active) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: st.title || 'DeskDeck',
+        artist: st.artist || '',
+        album: st.album || 'PC Audio',
+        artwork: st.art ? [{ src: `/api/media/art/${st.art}`, sizes: '240x240', type: 'image/png' }] : [],
+      });
+      navigator.mediaSession.playbackState = st.status === 'Playing' ? 'playing' : 'paused';
+      navigator.mediaSession.setActionHandler('play', () => send({ cmd: 'play' }));
+      navigator.mediaSession.setActionHandler('pause', () => send({ cmd: 'pause' }));
+      navigator.mediaSession.setActionHandler('previoustrack', () => send({ cmd: 'previous' }));
+      navigator.mediaSession.setActionHandler('nexttrack', () => send({ cmd: 'next' }));
+      navigator.mediaSession.setActionHandler('seekbackward', () => send({ cmd: 'seek_by', seconds: -10 }));
+      navigator.mediaSession.setActionHandler('seekforward', () => send({ cmd: 'seek_by', seconds: 10 }));
+    } catch { /* ignore */ }
+  }
+
+  q('#m-lockscreen').onclick = async () => {
+    lockActive = !lockActive;
+    q('#m-lockscreen').setAttribute('aria-pressed', String(lockActive));
+    const a = createSilentAudio();
+    if (lockActive) {
+      try { await a.play(); } catch { /* autoplay restricted */ }
+      syncMediaSession();
+      toast('Controlli su schermata di blocco attivi');
+    } else {
+      a.pause();
+      toast('Controlli su schermata di blocco disattivati');
+    }
+  };
 
   /* ---------- colore dominante della copertina ---------- */
   function accentFrom(img) {
@@ -102,6 +154,14 @@
     lp.dataset.mode = st.loop || 'None';
     lp.setAttribute('aria-pressed', String(st.loop && st.loop !== 'None'));
 
+    // Video & Audio Sink (82, 87)
+    q('#m-rate').textContent = `${st.rate || 1}x`;
+    q('#m-subs').setAttribute('aria-pressed', String(!!st.subtitles));
+    q('#m-fs').setAttribute('aria-pressed', String(!!st.fullscreen));
+    document.querySelectorAll('[data-sink]').forEach((b) => {
+      b.setAttribute('aria-pressed', String(b.dataset.sink === (st.audioSink || 'headphones')));
+    });
+
     q('#m-vol').hidden = st.volume === null;
     q('#m-mute').hidden = st.muted === null;
     q('#m-mute').dataset.muted = String(!!st.muted);
@@ -132,7 +192,7 @@
   function position() {
     if (!st) return 0;
     let p = st.position;
-    if (st.status === 'Playing') p += (performance.now() - recv) / 1000;
+    if (st.status === 'Playing') p += ((performance.now() - recv) / 1000) * (st.rate || 1);
     return st.length ? Math.min(p, st.length) : p;
   }
   function tick() {
@@ -162,6 +222,21 @@
     send({ cmd: 'loop', mode: next });
   });
   q('#m-mute').addEventListener('click', () => send({ cmd: 'mute' }));
+
+  // Controlli video (87) & uscita audio (82)
+  q('#m-rw10').onclick = () => send({ cmd: 'seek_by', seconds: -10 });
+  q('#m-ff10').onclick = () => send({ cmd: 'seek_by', seconds: 10 });
+  const rates = [0.5, 0.75, 1, 1.25, 1.5, 2];
+  q('#m-rate').onclick = () => {
+    const cur = st?.rate || 1;
+    const next = rates[(rates.indexOf(cur) + 1) % rates.length];
+    send({ cmd: 'rate', rate: next });
+  };
+  q('#m-subs').onclick = () => send({ cmd: 'subtitles' });
+  q('#m-fs').onclick = () => send({ cmd: 'fullscreen' });
+  document.querySelectorAll('[data-sink]').forEach((b) => {
+    b.onclick = () => send({ cmd: 'audio_sink', sink: b.dataset.sink });
+  });
 
   const seekEl = q('#m-seek');
   seekEl.addEventListener('pointerdown', () => { seeking = true; });
