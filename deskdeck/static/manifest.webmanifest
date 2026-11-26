@@ -1,0 +1,10 @@
+{
+  "name": "DeskDeck",
+  "short_name": "DeskDeck",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#1a1e23",
+  "theme_color": "#1a1e23",
+  "icons": [{ "src": "/static/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}
