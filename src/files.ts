@@ -1,5 +1,9 @@
 import crypto from 'node:crypto';
-import { renderAlbumArtPng, renderPdfPagePng } from './pngRenderer.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { collapseHome, expandHome, isRealHost } from './linuxEnv.js';
+import { renderAlbumArtPng } from './pngRenderer.js';
 
 export type FileKind = 'image' | 'video' | 'audio' | 'text' | 'pdf' | 'other';
 
@@ -7,29 +11,103 @@ export interface VirtualFile {
   id: string;
   name: string;
   dir: string;
+  absPath?: string;
   mime: string;
   kind: FileKind;
   size: number;
   mtime: number;
-  bytes: Buffer;
+  bytes?: Buffer;
+}
+
+export interface FileMeta {
+  id: string;
+  name: string;
+  dir: string;
+  absPath?: string;
+  mime: string;
+  kind: FileKind;
+  size: number;
+  mtime: number;
+  bytes?: Buffer;
 }
 
 export interface ShareLink {
   token: string;
   fileId: string;
   fileName: string;
+  absPath?: string;
   expiresAt: number; // unix ms
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.bmp': 'image/bmp',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.mov': 'video/quicktime',
+  '.avi': 'video/x-msvideo',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.flac': 'audio/flac',
+  '.m4a': 'audio/mp4',
+  '.opus': 'audio/opus',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.json': 'application/json',
+  '.csv': 'text/csv',
+  '.ts': 'text/plain',
+  '.js': 'text/javascript',
+  '.py': 'text/x-python',
+  '.html': 'text/html',
+  '.css': 'text/css',
+  '.log': 'text/plain',
+  '.sh': 'text/x-shellscript',
+  '.yml': 'text/yaml',
+  '.yaml': 'text/yaml',
+  '.xml': 'text/xml',
+  '.ini': 'text/plain',
+  '.conf': 'text/plain',
+  '.zip': 'application/zip',
+  '.tar': 'application/x-tar',
+  '.gz': 'application/gzip',
+};
+
+const SKIP_SEARCH_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.cache',
+  '__pycache__',
+  '.venv',
+  'venv',
+  '.local',
+  '.config',
+  'Trash',
+]);
+
+function inferMime(name: string, explicit?: string): string {
+  if (explicit && explicit !== 'application/octet-stream') return explicit;
+  const ext = path.extname(name).toLowerCase();
+  return MIME_BY_EXT[ext] || explicit || 'application/octet-stream';
 }
 
 function classifyMime(name: string, mime: string): FileKind {
   const lower = name.toLowerCase();
-  if (mime.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg)$/.test(lower)) return 'image';
-  if (mime.startsWith('video/') || /\.(mp4|webm|mkv|mov)$/.test(lower)) return 'video';
-  if (mime.startsWith('audio/') || /\.(mp3|wav|ogg|flac|m4a)$/.test(lower)) return 'audio';
+  if (mime.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg|bmp)$/.test(lower)) return 'image';
+  if (mime.startsWith('video/') || /\.(mp4|webm|mkv|mov|avi)$/.test(lower)) return 'video';
+  if (mime.startsWith('audio/') || /\.(mp3|wav|ogg|flac|m4a|opus)$/.test(lower)) return 'audio';
   if (mime === 'application/pdf' || lower.endsWith('.pdf')) return 'pdf';
   if (
     mime.startsWith('text/') ||
-    /\.(txt|md|json|csv|ts|js|py|html|css|log|sh|yml|yaml)$/.test(lower)
+    mime === 'application/json' ||
+    /\.(txt|md|json|csv|ts|js|py|html|css|log|sh|yml|yaml|xml|ini|conf)$/.test(lower)
   ) {
     return 'text';
   }
@@ -40,10 +118,9 @@ function makeId(seed: string): string {
   return crypto.createHash('sha1').update(seed).digest('hex').slice(0, 12);
 }
 
-/** Builds a tiny valid 1-second 440Hz WAV audio buffer so audio preview plays cleanly. */
 function makeSampleWav(): Buffer {
   const sampleRate = 8000;
-  const numSamples = sampleRate; // 1 second
+  const numSamples = sampleRate;
   const dataSize = numSamples;
   const buf = Buffer.alloc(44 + dataSize);
   buf.write('RIFF', 0);
@@ -51,8 +128,8 @@ function makeSampleWav(): Buffer {
   buf.write('WAVE', 8);
   buf.write('fmt ', 12);
   buf.writeUInt32LE(16, 16);
-  buf.writeUInt16LE(1, 20); // PCM
-  buf.writeUInt16LE(1, 22); // mono
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
   buf.writeUInt32LE(sampleRate, 24);
   buf.writeUInt32LE(sampleRate, 28);
   buf.writeUInt16LE(1, 32);
@@ -78,10 +155,15 @@ export class FileStore {
     '~/Progetti',
   ]);
   private files = new Map<string, VirtualFile>();
+  private realPathById = new Map<string, string>();
   private shares = new Map<string, ShareLink>();
+  private readonly realMode: boolean;
 
-  constructor() {
-    this.seed();
+  constructor(realMode = isRealHost()) {
+    this.realMode = realMode;
+    if (!this.realMode) {
+      this.seed();
+    }
   }
 
   private seed(): void {
@@ -151,20 +233,8 @@ trailer << /Size 6 /Root 1 0 R >>
 startxref
 429
 %%EOF`;
-    addSeed(
-      '~/Scaricati',
-      'Report_Mensile.pdf',
-      'application/pdf',
-      Buffer.from(minimalPdf, 'utf-8'),
-      5400
-    );
-    addSeed(
-      '~/Scaricati',
-      'Nota_Vocale.wav',
-      'audio/wav',
-      makeSampleWav(),
-      9000
-    );
+    addSeed('~/Scaricati', 'Report_Mensile.pdf', 'application/pdf', Buffer.from(minimalPdf, 'utf-8'), 5400);
+    addSeed('~/Scaricati', 'Nota_Vocale.wav', 'audio/wav', makeSampleWav(), 9000);
     addSeed(
       '~/Video',
       'Demo_Animazione.svg',
@@ -172,9 +242,7 @@ startxref
       Buffer.from(
         `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
   <rect width="640" height="360" fill="#131720"/>
-  <circle cx="320" cy="180" r="84" fill="none" stroke="#6d8dff" stroke-width="8">
-    <animate attributeName="r" values="55;95;55" dur="2.6s" repeatCount="indefinite"/>
-  </circle>
+  <circle cx="320" cy="180" r="84" fill="none" stroke="#6d8dff" stroke-width="8"/>
   <polygon points="295,148 360,180 295,212" fill="#e9e7e2"/>
   <text x="320" y="316" fill="#8d949e" font-family="system-ui,sans-serif" font-size="18" text-anchor="middle">Anteprima Video DeskDeck</text>
 </svg>`,
@@ -186,24 +254,115 @@ startxref
       '~/Progetti',
       'deskdeck.config.json',
       'application/json',
-      Buffer.from(
-        JSON.stringify({ host: 'DeskDeck-PC', port: 3000, layout: 'it', pdfApp: 'pdfcraft' }, null, 2),
-        'utf-8'
-      ),
+      Buffer.from(JSON.stringify({ host: 'DeskDeck-PC', port: 3000, layout: 'it', pdfApp: 'auto' }, null, 2), 'utf-8'),
       10800
     );
   }
 
+  private resolveSafeHome(dirInput?: string): string {
+    const homeReal = fs.realpathSync(os.homedir());
+    const expanded = expandHome((dirInput || '~').trim() || '~');
+    let resolved: string;
+    try {
+      resolved = fs.realpathSync(expanded);
+    } catch {
+      resolved = path.resolve(expanded);
+    }
+    if (resolved !== homeReal && !resolved.startsWith(homeReal + path.sep)) {
+      return homeReal;
+    }
+    return resolved;
+  }
+
+  private registerRealFile(absPath: string, st: fs.Stats): FileMeta {
+    const id = makeId(absPath);
+    this.realPathById.set(id, absPath);
+    const name = path.basename(absPath);
+    const mime = inferMime(name);
+    return {
+      id,
+      name,
+      dir: collapseHome(path.dirname(absPath)),
+      absPath,
+      mime,
+      kind: classifyMime(name, mime),
+      size: st.size,
+      mtime: Math.floor(st.mtimeMs / 1000),
+    };
+  }
+
   normalizeDir(dir?: string): string {
+    if (this.realMode) {
+      return collapseHome(this.resolveSafeHome(dir));
+    }
     const raw = (dir || '~').trim().replace(/\/+$/, '') || '~';
     return this.dirs.has(raw) ? raw : '~';
   }
 
   listAllDirs(): string[] {
+    if (this.realMode) {
+      const home = os.homedir();
+      const out = ['~'];
+      try {
+        for (const ent of fs.readdirSync(home, { withFileTypes: true })) {
+          if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+          out.push(`~/${ent.name}`);
+        }
+      } catch {
+        // ignore
+      }
+      return out.sort((a, b) => a.localeCompare(b, 'it'));
+    }
     return Array.from(this.dirs).sort((a, b) => a.localeCompare(b, 'it'));
   }
 
   listDir(dirInput?: string) {
+    if (this.realMode) {
+      const absDir = this.resolveSafeHome(dirInput);
+      const current = collapseHome(absDir);
+      const subdirs: Array<{ name: string; path: string; count: number }> = [];
+      const files: FileMeta[] = [];
+
+      let entries: fs.Dirent[] = [];
+      try {
+        entries = fs.readdirSync(absDir, { withFileTypes: true });
+      } catch {
+        entries = [];
+      }
+
+      for (const ent of entries) {
+        if (ent.name.startsWith('.')) continue;
+        const full = path.join(absDir, ent.name);
+        try {
+          if (ent.isDirectory()) {
+            let count = 0;
+            try {
+              count = fs.readdirSync(full).filter((n) => !n.startsWith('.')).length;
+            } catch {
+              count = 0;
+            }
+            subdirs.push({ name: ent.name, path: collapseHome(full), count });
+          } else if (ent.isFile()) {
+            const st = fs.statSync(full);
+            files.push(this.registerRealFile(full, st));
+          }
+        } catch {
+          // ignore unreadable entry
+        }
+      }
+
+      subdirs.sort((a, b) => a.name.localeCompare(b.name, 'it'));
+      files.sort((a, b) => b.mtime - a.mtime);
+
+      return {
+        path: current,
+        parent: current === '~' ? null : collapseHome(path.dirname(absDir)),
+        dirs: subdirs,
+        files,
+        allDirs: this.listAllDirs(),
+      };
+    }
+
     const current = this.normalizeDir(dirInput);
     const subdirs: Array<{ name: string; path: string; count: number }> = [];
     for (const d of this.dirs) {
@@ -245,7 +404,41 @@ startxref
 
   search(query: string) {
     const q = query.trim().toLowerCase();
-    const results = Array.from(this.files.values())
+    if (this.realMode) {
+      const results: FileMeta[] = [];
+      const home = os.homedir();
+      const walk = (dirPath: string, depth: number) => {
+        if (depth > 4 || results.length >= 80) return;
+        let entries: fs.Dirent[];
+        try {
+          entries = fs.readdirSync(dirPath, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const ent of entries) {
+          if (results.length >= 80) break;
+          if (ent.name.startsWith('.') || SKIP_SEARCH_DIRS.has(ent.name)) continue;
+          const full = path.join(dirPath, ent.name);
+          if (ent.isDirectory()) {
+            walk(full, depth + 1);
+          } else if (ent.isFile()) {
+            if (!q || ent.name.toLowerCase().includes(q) || collapseHome(dirPath).toLowerCase().includes(q)) {
+              try {
+                const st = fs.statSync(full);
+                results.push(this.registerRealFile(full, st));
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      };
+      walk(home, 0);
+      results.sort((a, b) => b.mtime - a.mtime);
+      return results.slice(0, 60);
+    }
+
+    return Array.from(this.files.values())
       .filter((f) => !q || f.name.toLowerCase().includes(q) || f.dir.toLowerCase().includes(q))
       .sort((a, b) => b.mtime - a.mtime)
       .slice(0, 60)
@@ -258,28 +451,42 @@ startxref
         size: f.size,
         mtime: f.mtime,
       }));
-    return results;
   }
 
   createFolder(parentDir: string, name: string): string {
+    const clean = name.trim().replace(/[/\\]/g, '').slice(0, 80);
+    if (!clean || clean === '.' || clean === '..') throw new Error('Nome cartella non valido');
+    if (this.realMode) {
+      const absParent = this.resolveSafeHome(parentDir);
+      const target = path.join(absParent, clean);
+      fs.mkdirSync(target, { recursive: true });
+      return collapseHome(target);
+    }
     const parent = this.normalizeDir(parentDir);
-    const clean = name.trim().replace(/[/\\]/g, '').slice(0, 48);
-    if (!clean) throw new Error('Nome cartella non valido');
     const nextPath = parent === '~' ? `~/${clean}` : `${parent}/${clean}`;
     this.dirs.add(nextPath);
     return nextPath;
   }
 
   uploadFile(dirInput: string, name: string, mime: string, bytes: Buffer) {
+    const cleanName = (name.trim().replace(/[/\\]/g, '_') || 'file').slice(0, 140);
+    if (this.realMode) {
+      const absDir = this.resolveSafeHome(dirInput);
+      fs.mkdirSync(absDir, { recursive: true });
+      const destAbs = path.join(absDir, cleanName);
+      fs.writeFileSync(destAbs, bytes);
+      const st = fs.statSync(destAbs);
+      return this.registerRealFile(destAbs, st);
+    }
     const dir = this.normalizeDir(dirInput);
-    const cleanName = (name.trim().replace(/[/\\]/g, '_') || 'file').slice(0, 120);
     const id = makeId(`${dir}/${cleanName}/${Date.now()}/${Math.random()}`);
+    const resolvedMime = inferMime(cleanName, mime);
     const entry: VirtualFile = {
       id,
       name: cleanName,
       dir,
-      mime: mime || 'application/octet-stream',
-      kind: classifyMime(cleanName, mime || ''),
+      mime: resolvedMime,
+      kind: classifyMime(cleanName, resolvedMime),
       size: bytes.byteLength,
       mtime: Math.floor(Date.now() / 1000),
       bytes,
@@ -296,22 +503,62 @@ startxref
     };
   }
 
-  getFile(fid: string): VirtualFile | undefined {
+  getFile(fid: string): FileMeta | undefined {
+    if (this.realMode) {
+      const absPath = this.realPathById.get(fid);
+      if (!absPath || !fs.existsSync(absPath)) return undefined;
+      try {
+        const st = fs.statSync(absPath);
+        if (!st.isFile()) return undefined;
+        return this.registerRealFile(absPath, st);
+      } catch {
+        return undefined;
+      }
+    }
     return this.files.get(fid);
   }
 
   renameFile(fid: string, newName: string) {
+    const clean = newName.trim().replace(/[/\\]/g, '_').slice(0, 140);
+    if (!clean || clean === '.' || clean === '..') throw new Error('Nome file non valido');
+
+    if (this.realMode) {
+      const absPath = this.realPathById.get(fid);
+      if (!absPath || !fs.existsSync(absPath)) return null;
+      const newAbs = path.join(path.dirname(absPath), clean);
+      fs.renameSync(absPath, newAbs);
+      this.realPathById.delete(fid);
+      const st = fs.statSync(newAbs);
+      return this.registerRealFile(newAbs, st);
+    }
+
     const f = this.files.get(fid);
     if (!f) return null;
-    const clean = newName.trim().replace(/[/\\]/g, '_').slice(0, 120);
-    if (!clean) throw new Error('Nome file non valido');
     f.name = clean;
+    f.mime = inferMime(clean);
     f.kind = classifyMime(clean, f.mime);
     f.mtime = Math.floor(Date.now() / 1000);
     return { id: f.id, name: f.name, dir: f.dir, mime: f.mime, kind: f.kind, size: f.size, mtime: f.mtime };
   }
 
   moveFile(fid: string, targetDir: string) {
+    if (this.realMode) {
+      const absPath = this.realPathById.get(fid);
+      if (!absPath || !fs.existsSync(absPath)) return null;
+      const destDirAbs = this.resolveSafeHome(targetDir);
+      fs.mkdirSync(destDirAbs, { recursive: true });
+      const destAbs = path.join(destDirAbs, path.basename(absPath));
+      try {
+        fs.renameSync(absPath, destAbs);
+      } catch {
+        fs.copyFileSync(absPath, destAbs);
+        fs.unlinkSync(absPath);
+      }
+      this.realPathById.delete(fid);
+      const st = fs.statSync(destAbs);
+      return this.registerRealFile(destAbs, st);
+    }
+
     const f = this.files.get(fid);
     if (!f) return null;
     const dir = this.normalizeDir(targetDir);
@@ -321,6 +568,17 @@ startxref
   }
 
   deleteFile(fid: string): boolean {
+    if (this.realMode) {
+      const absPath = this.realPathById.get(fid);
+      if (!absPath || !fs.existsSync(absPath)) return false;
+      fs.unlinkSync(absPath);
+      this.realPathById.delete(fid);
+      for (const [token, s] of this.shares.entries()) {
+        if (s.fileId === fid) this.shares.delete(token);
+      }
+      return true;
+    }
+
     const deleted = this.files.delete(fid);
     if (deleted) {
       for (const [token, s] of this.shares.entries()) {
@@ -331,25 +589,35 @@ startxref
   }
 
   createShare(fid: string, ttlSeconds = 3600): ShareLink | null {
-    const f = this.files.get(fid);
+    const f = this.getFile(fid);
     if (!f) return null;
     const token = crypto.randomBytes(8).toString('hex');
     const link: ShareLink = {
       token,
       fileId: f.id,
       fileName: f.name,
+      absPath: f.absPath,
       expiresAt: Date.now() + Math.max(60, ttlSeconds) * 1000,
     };
     this.shares.set(token, link);
     return link;
   }
 
-  resolveShare(token: string): { file: VirtualFile; link: ShareLink } | null {
+  resolveShare(token: string): { file: FileMeta; link: ShareLink } | null {
     const link = this.shares.get(token);
     if (!link) return null;
     if (Date.now() > link.expiresAt) {
       this.shares.delete(token);
       return null;
+    }
+    if (this.realMode && link.absPath) {
+      if (!fs.existsSync(link.absPath)) {
+        this.shares.delete(token);
+        return null;
+      }
+      const st = fs.statSync(link.absPath);
+      const file = this.registerRealFile(link.absPath, st);
+      return { file, link };
     }
     const file = this.files.get(link.fileId);
     if (!file) {

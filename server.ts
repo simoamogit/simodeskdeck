@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,41 +8,92 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import multer from 'multer';
 import QRCode from 'qrcode';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { AppCatalog, DEFAULT_PINNED } from './src/apps.js';
+import { AppCatalog } from './src/apps.js';
 import { ClipboardService } from './src/clipboard.js';
 import { FileStore } from './src/files.js';
+import { InputDeviceController } from './src/inputdev.js';
+import { ConfigStore, getLanIp, isRealHost, runCmd, whichCmd } from './src/linuxEnv.js';
 import { MediaService } from './src/media.js';
-import { PdfStore, type PdfPlacementInput } from './src/pdfs.js';
+import { PdfStore, renderRealPdfPageToPng, type PdfPlacementInput } from './src/pdfs.js';
 import { SignatureStore, decodeDataUrl } from './src/signatures.js';
 import { SystemState, type AudioSinkId, type DisplayMode, type PowerProfile } from './src/system.js';
 
-const PORT = Number(process.env.PORT || 3000);
-const HOST_NAME = process.env.DESKDECK_HOST || os.hostname() || 'DeskDeck-PC';
+const REAL_HOST = isRealHost();
+const LIGHT_QR = process.argv.includes('--light');
+const config = new ConfigStore();
+
+function parseCliPort(): number | null {
+  const idx = process.argv.indexOf('--port');
+  if (idx !== -1 && process.argv[idx + 1]) {
+    const p = Number(process.argv[idx + 1]);
+    if (Number.isInteger(p) && p >= 1024 && p <= 65535) return p;
+  }
+  return null;
+}
+
+const PORT =
+  parseCliPort() ||
+  Number(process.env.PORT || 0) ||
+  config.data.settings?.port ||
+  3000;
+const HOST_NAME =
+  process.env.DESKDECK_HOST ||
+  config.data.settings?.hostName ||
+  os.hostname() ||
+  'DeskDeck-PC';
+
 const COOKIE_TOKEN = 'deskdeck_token';
 const COOKIE_UNPAIRED = 'deskdeck_unpaired';
 const MAX_PIN_FAILS = 5;
 const STATIC_DIR = path.resolve(process.cwd(), 'static');
 
-const catalog = new AppCatalog();
-const signatures = new SignatureStore();
-const pdfStore = new PdfStore();
-const clip = new ClipboardService();
-const media = new MediaService();
-const fileStore = new FileStore();
-const sys = new SystemState(HOST_NAME, PORT);
+const catalog = new AppCatalog(REAL_HOST);
+const signatures = new SignatureStore(undefined, REAL_HOST);
+const sys = new SystemState(HOST_NAME, PORT, REAL_HOST);
 
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } });
+if (config.data.settings) {
+  const s = config.data.settings;
+  if (s.hostName) sys.settings.hostName = s.hostName;
+  if (s.port) sys.settings.port = s.port;
+  if (s.pdfRoots) sys.settings.pdfRoots = s.pdfRoots;
+  if (s.pdfApp) sys.settings.pdfApp = s.pdfApp;
+  if (s.keyboardLayout) sys.settings.keyboardLayout = s.keyboardLayout;
+  if (typeof s.wizardDone === 'boolean') sys.settings.wizardDone = s.wizardDone;
+}
 
-const validTokenHashes = new Set<string>();
-let pinnedIds: string[] = [...DEFAULT_PINNED];
+const pdfStore = new PdfStore(
+  () =>
+    sys.settings.pdfRoots
+      .split(':')
+      .map((x) => x.trim())
+      .filter(Boolean),
+  REAL_HOST
+);
+const clip = new ClipboardService(REAL_HOST);
+const media = new MediaService(REAL_HOST);
+const fileStore = new FileStore(REAL_HOST);
+const inputDev = new InputDeviceController(sys.settings.keyboardLayout, REAL_HOST);
+
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024 } });
+
+const validTokenHashes = new Set<string>(config.data.pairedTokens || []);
+let pinnedIds: string[] = config.data.pinnedIds?.length ? [...config.data.pinnedIds] : catalog.defaultPinned();
+let cachedRunningAppIds: string[] = [];
+
+function persistConfig(): void {
+  config.data.pairedTokens = Array.from(validTokenHashes);
+  config.data.pinnedIds = pinnedIds;
+  config.data.settings = { ...sys.settings };
+  config.save();
+}
 
 const pairing = {
-  pin: process.env.DESKDECK_PIN || '000000',
+  pin: process.env.DESKDECK_PIN || (REAL_HOST ? String(crypto.randomInt(0, 1_000_000)).padStart(6, '0') : '000000'),
   fails: 0,
   rotate() {
     this.pin = process.env.DESKDECK_PIN || String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
     this.fails = 0;
-    console.log(`[abbinamento] PIN attivo: ${this.pin}`);
+    console.log(`[abbinamento] Nuovo PIN attivo: ${this.pin}`);
   },
 };
 
@@ -76,6 +128,7 @@ function cookieOpts(req: Request, maxAge: number) {
 function issueToken(req: Request, res: Response): void {
   const token = crypto.randomBytes(32).toString('base64url');
   validTokenHashes.add(hashToken(token));
+  persistConfig();
   const opts = cookieOpts(req, 1000 * 60 * 60 * 24 * 365);
   res.clearCookie(COOKIE_UNPAIRED, { ...opts, maxAge: undefined });
   res.cookie(COOKIE_TOKEN, token, opts);
@@ -86,6 +139,11 @@ function isAuthedCookies(cookies: Record<string, string> | undefined): boolean {
   const token = cookies[COOKIE_TOKEN];
   if (!token) return false;
   return validTokenHashes.has(hashToken(token));
+}
+
+function isLoopback(req: Request): boolean {
+  const ip = req.ip || req.socket.remoteAddress || '';
+  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
 }
 
 function requireAuth(req: Request, res: Response, next: NextFunction): void {
@@ -122,7 +180,7 @@ app.get('/', (_req, res) => {
 
 // ---------- Web Share Target (44) ----------
 
-app.post('/share', upload.array('file', 5), (req, res) => {
+app.post('/share', requireAuth, upload.array('file', 5), async (req, res) => {
   const title = String(req.body?.title || '').trim();
   const text = String(req.body?.text || '').trim();
   const url = String(req.body?.url || '').trim();
@@ -130,7 +188,7 @@ app.post('/share', upload.array('file', 5), (req, res) => {
 
   const combined = [title, text, url].filter(Boolean).join('\n');
   if (combined) {
-    clip.setText(combined);
+    await clip.setText(combined);
   }
   for (const f of files) {
     if (f.mimetype.startsWith('image/')) {
@@ -142,13 +200,13 @@ app.post('/share', upload.array('file', 5), (req, res) => {
   res.redirect('/?shared=1');
 });
 
-app.get('/share', (req, res) => {
+app.get('/share', requireAuth, async (req, res) => {
   const combined = [req.query.title, req.query.text, req.query.url]
     .map((v) => String(v || '').trim())
     .filter(Boolean)
     .join('\n');
   if (combined) {
-    clip.setText(combined);
+    await clip.setText(combined);
   }
   res.redirect('/?shared=1');
 });
@@ -158,7 +216,7 @@ app.get('/share', (req, res) => {
 app.get('/api/status', (req, res) => {
   const cookies = (req.cookies || {}) as Record<string, string>;
   let ok = isAuthedCookies(cookies);
-  if (!ok && !cookies[COOKIE_UNPAIRED]) {
+  if (!REAL_HOST && !ok && !cookies[COOKIE_UNPAIRED]) {
     issueToken(req, res);
     ok = true;
   }
@@ -181,10 +239,16 @@ app.post('/api/pair', (req, res) => {
     pairing.fails += 1;
     if (pairing.fails >= MAX_PIN_FAILS) {
       pairing.rotate();
-      res.status(403).json({ detail: `Troppi tentativi: usa il nuovo PIN (${pairing.pin})` });
+      res.status(403).json({
+        detail: REAL_HOST
+          ? 'Troppi tentativi: controlla il nuovo PIN sul terminale del PC'
+          : `Troppi tentativi: usa il nuovo PIN (${pairing.pin})`,
+      });
       return;
     }
-    res.status(403).json({ detail: `PIN errato (PIN demo: ${pairing.pin})` });
+    res.status(403).json({
+      detail: REAL_HOST ? 'PIN errato' : `PIN errato (PIN demo: ${pairing.pin})`,
+    });
     return;
   }
 
@@ -197,6 +261,7 @@ app.post('/api/logout', requireAuth, (req, res) => {
   const token = (req.cookies as Record<string, string>)[COOKIE_TOKEN];
   if (token) {
     validTokenHashes.delete(hashToken(token));
+    persistConfig();
   }
   const opts = cookieOpts(req, 1000 * 60 * 60 * 24 * 7);
   res.clearCookie(COOKIE_TOKEN, { ...opts, maxAge: undefined });
@@ -204,10 +269,16 @@ app.post('/api/logout', requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/local/pairing', (_req, res) => {
+app.get('/api/local/pairing', (req, res) => {
+  const authed = isAuthedCookies(req.cookies as Record<string, string>);
+  if (REAL_HOST && !authed && !isLoopback(req)) {
+    res.status(401).json({ detail: 'Telefono non abbinato' });
+    return;
+  }
+  const ip = REAL_HOST ? getLanIp() : '0.0.0.0';
   res.json({
-    ip: '0.0.0.0',
-    port: sys.settings.port,
+    ip,
+    port: PORT,
     pin: pairing.pin,
     url: `/?pin=${pairing.pin}`,
     paired: validTokenHashes.size,
@@ -232,8 +303,13 @@ app.get('/api/qr', requireAuth, async (req, res) => {
 
 // ---------- app e deck ----------
 
+function mergedRunningApps(): string[] {
+  if (!REAL_HOST) return sys.getRunningAppIds();
+  return Array.from(new Set([...sys.getRunningAppIds(), ...cachedRunningAppIds]));
+}
+
 function enrichApp(a: NonNullable<ReturnType<AppCatalog['get']>>) {
-  const running = new Set(sys.getRunningAppIds());
+  const running = new Set(mergedRunningApps());
   const toggles = sys.getToggleStates();
   return {
     id: a.id,
@@ -246,6 +322,7 @@ function enrichApp(a: NonNullable<ReturnType<AppCatalog['get']>>) {
 }
 
 app.get('/api/apps', requireAuth, (_req, res) => {
+  if (REAL_HOST) cachedRunningAppIds = catalog.detectRunningAppIds();
   const out = [];
   for (const id of pinnedIds) {
     if (id.startsWith('folder:') && !catalog.get(id)) {
@@ -261,7 +338,8 @@ app.get('/api/apps/all', requireAuth, (req, res) => {
   if (req.query.refresh === '1') {
     catalog.scan();
   }
-  const running = new Set(sys.getRunningAppIds());
+  if (REAL_HOST) cachedRunningAppIds = catalog.detectRunningAppIds();
+  const running = new Set(mergedRunningApps());
   const toggles = sys.getToggleStates();
   res.json(
     catalog.listing().map((a) => ({
@@ -287,10 +365,11 @@ app.put('/api/apps/pinned', requireAuth, (req, res) => {
     }
   }
   pinnedIds = next;
+  persistConfig();
   res.json({ ok: true });
 });
 
-app.post('/api/launch', requireAuth, (req, res) => {
+app.post('/api/launch', requireAuth, async (req, res) => {
   const id = String(req.body?.id ?? '');
   if (id.startsWith('folder:') && !catalog.get(id)) {
     catalog.registerFolderTile(id.slice('folder:'.length));
@@ -310,9 +389,45 @@ app.post('/api/launch', requireAuth, (req, res) => {
   }
 
   if (entry.kind === 'folder') {
-    sys.tray.lastEvent = `Cartella aperta: ${entry.targetPath}`;
-    broadcastSys();
-    res.json({ ok: true, kind: 'folder', path: entry.targetPath || '~', label: `Cartella aperta: ${entry.name}` });
+    try {
+      if (REAL_HOST) await catalog.launchApp(entry);
+      sys.tray.lastEvent = `Cartella aperta: ${entry.targetPath}`;
+      broadcastSys();
+      res.json({ ok: true, kind: 'folder', path: entry.targetPath || '~', label: `Cartella aperta: ${entry.name}` });
+    } catch (err) {
+      res.status(500).json({ detail: (err as Error).message });
+    }
+    return;
+  }
+
+  if (REAL_HOST) {
+    const matchWin = sys.windows.find(
+      (w) =>
+        w.appId === entry.id ||
+        w.title.toLowerCase().includes(entry.name.toLowerCase()) ||
+        (entry.wmClass && w.title.toLowerCase().includes(entry.wmClass.toLowerCase()))
+    );
+    if (matchWin && (whichCmd('kdotool') || whichCmd('wmctrl'))) {
+      sys.focusWindow(matchWin.id);
+      sys.tray.lastEvent = `In primo piano: ${entry.name}`;
+      broadcastSys();
+      res.json({ ok: true, kind: 'app', action: 'focused', label: `Portata in primo piano: ${entry.name}` });
+      return;
+    }
+
+    try {
+      await catalog.launchApp(entry);
+      cachedRunningAppIds = Array.from(new Set([...cachedRunningAppIds, entry.id]));
+      sys.tray.lastEvent = `Avviata: ${entry.name}`;
+      broadcastSys();
+      setTimeout(() => {
+        cachedRunningAppIds = catalog.detectRunningAppIds();
+        sys.refreshHostState().then(broadcastSys).catch(() => {});
+      }, 1200);
+      res.json({ ok: true, kind: 'app', action: 'launched', label: `Avviata: ${entry.name}` });
+    } catch (err) {
+      res.status(500).json({ detail: `Errore avvio ${entry.name}: ${(err as Error).message}` });
+    }
     return;
   }
 
@@ -330,7 +445,14 @@ app.post('/api/launch', requireAuth, (req, res) => {
 app.post('/api/apps/:appId/close', requireAuth, (req, res) => {
   const appId = String(req.params.appId);
   const force = Boolean(req.body?.force);
-  const closed = sys.closeApp(appId, force);
+  const entry = catalog.get(appId);
+  let closed = sys.closeApp(appId, force);
+  if (REAL_HOST && entry) {
+    if (catalog.closeAppOnHost(entry, force)) {
+      closed = Math.max(1, closed);
+    }
+    cachedRunningAppIds = catalog.detectRunningAppIds();
+  }
   broadcastSys();
   res.json({ ok: true, closed });
 });
@@ -340,14 +462,14 @@ app.get('/api/icon/:appId', requireAuth, (req, res) => {
   if (appId.startsWith('folder:') && !catalog.get(appId)) {
     catalog.registerFolderTile(appId.slice('folder:'.length));
   }
-  const svg = catalog.iconSvg(appId);
-  if (!svg) {
+  const asset = catalog.iconAsset(appId);
+  if (!asset) {
     res.status(404).end();
     return;
   }
-  res.setHeader('Content-Type', 'image/svg+xml');
+  res.setHeader('Content-Type', asset.contentType);
   res.setHeader('Cache-Control', 'private, max-age=86400');
-  res.send(svg);
+  res.send(asset.data);
 });
 
 // ---------- appunti & link ----------
@@ -362,13 +484,13 @@ app.get('/api/clipboard/image/:id', requireAuth, (req, res) => {
   res.send(img.bytes);
 });
 
-app.post('/api/clipboard/text', requireAuth, (req, res) => {
+app.post('/api/clipboard/text', requireAuth, async (req, res) => {
   const text = String(req.body?.text || '').trim();
   if (!text) {
     res.status(400).json({ detail: 'Inserisci un testo da inviare' });
     return;
   }
-  clip.setText(text);
+  await clip.setText(text);
   res.json({ ok: true });
 });
 
@@ -382,9 +504,9 @@ app.post('/api/clipboard/image', requireAuth, upload.single('image'), (req, res)
   res.json({ ok: true, id: item.id });
 });
 
-app.post('/api/open-url', requireAuth, (req, res) => {
+app.post('/api/open-url', requireAuth, async (req, res) => {
   try {
-    const opened = clip.recordOpenUrl(String(req.body?.url || ''));
+    const opened = await clip.openUrl(String(req.body?.url || ''));
     sys.tray.lastEvent = `Link aperto: ${opened}`;
     broadcastSys();
     res.json({ ok: true, url: opened });
@@ -428,10 +550,26 @@ app.post('/api/files/upload', requireAuth, upload.array('files', 10), (req, res)
   res.json({ ok: true, files: uploaded });
 });
 
-app.get('/api/files/:fid/preview', requireAuth, (req, res) => {
+app.get('/api/files/:fid/preview', requireAuth, async (req, res) => {
   const f = fileStore.getFile(String(req.params.fid));
   if (!f) {
     res.status(404).json({ detail: 'File non trovato' });
+    return;
+  }
+  if (f.absPath && fs.existsSync(f.absPath)) {
+    if (f.kind === 'pdf') {
+      try {
+        const png = await renderRealPdfPageToPng(f.absPath, 0, 800);
+        res.setHeader('Content-Type', 'image/png');
+        res.send(png);
+      } catch {
+        res.status(404).json({ detail: 'Anteprima PDF non disponibile' });
+      }
+      return;
+    }
+    res.setHeader('Content-Type', f.mime || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `inline; filename="${f.name.replace(/"/g, '')}"`);
+    res.sendFile(f.absPath);
     return;
   }
   res.setHeader('Content-Type', f.mime || 'application/octet-stream');
@@ -443,6 +581,10 @@ app.get('/api/files/:fid/download', requireAuth, (req, res) => {
   const f = fileStore.getFile(String(req.params.fid));
   if (!f) {
     res.status(404).json({ detail: 'File non trovato' });
+    return;
+  }
+  if (f.absPath && fs.existsSync(f.absPath)) {
+    res.download(f.absPath, f.name);
     return;
   }
   res.setHeader('Content-Type', f.mime || 'application/octet-stream');
@@ -495,11 +637,14 @@ app.post('/api/files/:fid/share', requireAuth, (req, res) => {
   });
 });
 
-// Public temporary share link (56)
 app.get('/s/:token', (req, res) => {
   const resolved = fileStore.resolveShare(String(req.params.token));
   if (!resolved) {
     res.status(404).send('Link scaduto o non valido.');
+    return;
+  }
+  if (resolved.file.absPath && fs.existsSync(resolved.file.absPath)) {
+    res.download(resolved.file.absPath, resolved.file.name);
     return;
   }
   res.setHeader('Content-Type', resolved.file.mime || 'application/octet-stream');
@@ -552,20 +697,24 @@ app.delete('/api/signatures/:sid', requireAuth, (req, res) => {
 });
 
 app.get('/api/pdftree', requireAuth, async (_req, res) => {
-  res.json(await pdfStore.getTree());
+  res.json(await pdfStore.getTree(false));
 });
 
 app.post('/api/pdftree/refresh', requireAuth, async (_req, res) => {
-  res.json(await pdfStore.getTree());
+  res.json(await pdfStore.getTree(true));
 });
 
 app.get('/api/pdf/:pid/info', requireAuth, async (req, res) => {
-  const info = await pdfStore.getInfo(String(req.params.pid));
-  if (!info) {
-    res.status(404).json({ detail: "File non trovato: aggiorna l'elenco" });
-    return;
+  try {
+    const info = await pdfStore.getInfo(String(req.params.pid));
+    if (!info) {
+      res.status(404).json({ detail: "File non trovato: aggiorna l'elenco" });
+      return;
+    }
+    res.json({ name: info.name, pages: info.pages });
+  } catch (err) {
+    res.status(400).json({ detail: `PDF non leggibile: ${(err as Error).message}` });
   }
-  res.json(info);
 });
 
 app.get('/api/pdf/:pid/page/:n', requireAuth, async (req, res) => {
@@ -634,45 +783,55 @@ app.get('/api/pdf/:pid/download', requireAuth, async (req, res) => {
     res.status(404).json({ detail: "File non trovato: aggiorna l'elenco" });
     return;
   }
+  if (doc.absPath && fs.existsSync(doc.absPath)) {
+    res.download(doc.absPath, doc.name);
+    return;
+  }
   res.setHeader('Content-Type', 'application/pdf');
   res.setHeader('Content-Disposition', `attachment; filename="${doc.name.replace(/"/g, '')}"`);
-  res.send(Buffer.from(doc.bytes));
+  res.send(Buffer.from(doc.bytes || []));
 });
 
 app.post('/api/pdf/:pid/open', requireAuth, async (req, res) => {
-  const info = await pdfStore.getInfo(String(req.params.pid));
-  if (!info) {
-    res.status(404).json({ detail: 'File non trovato' });
-    return;
+  try {
+    const ok = await pdfStore.openOnPc(String(req.params.pid), sys.settings.pdfApp);
+    if (!ok) {
+      res.status(404).json({ detail: 'File non trovato' });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ detail: (err as Error).message });
   }
-  res.json({ ok: true });
 });
 
 // ---------- musica ----------
 
 app.get('/api/media/art/:aid', requireAuth, (req, res) => {
-  const png = media.art(String(req.params.aid));
-  if (!png) {
+  const art = media.art(String(req.params.aid));
+  if (!art) {
     res.status(404).json({ detail: 'Copertina non disponibile' });
     return;
   }
-  res.setHeader('Content-Type', 'image/png');
+  res.setHeader('Content-Type', art.mime);
   res.setHeader('Cache-Control', 'private, max-age=3600');
-  res.send(png);
+  res.send(art.bytes);
 });
 
 // ---------- sistema e impostazioni (160, 161, 168) ----------
 
-app.get('/api/system', requireAuth, (_req, res) => {
-  res.json(sys.getSnapshot());
+app.get('/api/system', requireAuth, async (_req, res) => {
+  if (REAL_HOST) await sys.refreshHostState();
+  res.json(getSysPayload());
 });
 
 app.get('/api/settings', requireAuth, (_req, res) => {
   res.json(sys.settings);
 });
 
-app.put('/api/settings', requireAuth, (req, res) => {
+app.put('/api/settings', requireAuth, async (req, res) => {
   const b = req.body || {};
+  let rootsChanged = false;
   if (typeof b.hostName === 'string' && b.hostName.trim()) {
     sys.settings.hostName = b.hostName.trim().slice(0, 40);
   }
@@ -681,16 +840,23 @@ app.put('/api/settings', requireAuth, (req, res) => {
     if (Number.isInteger(p) && p >= 1024 && p <= 65535) sys.settings.port = p;
   }
   if (typeof b.pdfRoots === 'string') {
-    sys.settings.pdfRoots = b.pdfRoots.trim().slice(0, 300) || '~/Documenti';
+    const nextRoots = b.pdfRoots.trim().slice(0, 300) || '~/Documenti';
+    if (nextRoots !== sys.settings.pdfRoots) rootsChanged = true;
+    sys.settings.pdfRoots = nextRoots;
   }
   if (typeof b.pdfApp === 'string') {
-    sys.settings.pdfApp = b.pdfApp.trim().slice(0, 40) || 'pdfcraft';
+    sys.settings.pdfApp = b.pdfApp.trim().slice(0, 40) || 'auto';
   }
   if (typeof b.keyboardLayout === 'string' && ['it', 'us', 'de', 'fr', 'es'].includes(b.keyboardLayout)) {
     sys.settings.keyboardLayout = b.keyboardLayout;
+    inputDev.setLayout(sys.settings.keyboardLayout);
   }
   if (typeof b.wizardDone === 'boolean') {
     sys.settings.wizardDone = b.wizardDone;
+  }
+  persistConfig();
+  if (REAL_HOST && rootsChanged) {
+    pdfStore.scanDisk().catch(() => {});
   }
   broadcastSys();
   res.json(sys.settings);
@@ -705,14 +871,23 @@ const allClients = new Set<WebSocket>();
 const clipSubs = new Set<WebSocket>();
 const mediaSubs = new Set<WebSocket>();
 
+function getSysPayload() {
+  const snap = sys.getSnapshot();
+  if (REAL_HOST) {
+    snap.runningApps = mergedRunningApps();
+  }
+  return snap;
+}
+
 function broadcastSys(): void {
-  const payload = JSON.stringify({ t: 'sys', ...sys.getSnapshot() });
+  const payload = JSON.stringify({ t: 'sys', ...getSysPayload() });
   for (const ws of allClients) {
     if (ws.readyState === ws.OPEN) ws.send(payload);
     else allClients.delete(ws);
   }
 }
 
+clip.hasSubscribers = () => clipSubs.size > 0;
 clip.onChange = () => {
   const payload = JSON.stringify(clip.getPayload());
   for (const ws of clipSubs) {
@@ -723,15 +898,20 @@ clip.onChange = () => {
 
 media.hasSubscribers = () => mediaSubs.size > 0;
 media.onChange = (state) => {
+  if (state.audioSink && state.audioSink !== sys.activeSink) {
+    sys.activeSink = state.audioSink;
+  }
   const payload = JSON.stringify({ t: 'media', ...state });
   for (const ws of mediaSubs) {
     if (ws.readyState === ws.OPEN) ws.send(payload);
     else mediaSubs.delete(ws);
   }
 };
-media.start();
+media.onKey = (k, mods) => {
+  if (!sys.tray.paused) inputDev.key(k, mods);
+};
 
-function handleSysCmd(ws: WebSocket, m: Record<string, unknown>): void {
+async function handleSysCmd(ws: WebSocket, m: Record<string, unknown>): Promise<void> {
   const cmd = String(m.cmd || '');
   switch (cmd) {
     case 'brightness':
@@ -744,49 +924,35 @@ function handleSysCmd(ws: WebSocket, m: Record<string, unknown>): void {
       break;
     case 'display_mode':
       if (m.mode === 'primary' || m.mode === 'extend' || m.mode === 'duplicate' || m.mode === 'secondary') {
-        sys.setDisplayMode(m.mode);
+        await sys.setDisplayMode(m.mode);
       }
       break;
     case 'pc_theme':
-      sys.pcTheme = m.theme === 'light' ? 'light' : 'dark';
+      sys.setPcTheme(m.theme === 'light' ? 'light' : 'dark');
       break;
     case 'toggle':
       if (typeof m.id === 'string') sys.toggleKey(m.id);
       break;
     case 'wifi_toggle':
-      sys.wifiEnabled = !sys.wifiEnabled;
+      await sys.wifiToggle();
       break;
-    case 'wifi_connect': {
-      const id = String(m.id || '');
-      for (const n of sys.wifiNetworks) n.connected = n.id === id;
-      sys.wifiEnabled = true;
+    case 'wifi_connect':
+      await sys.wifiConnect(String(m.id || ''));
       break;
-    }
-    case 'vpn_connect': {
-      const id = String(m.id || '');
-      let anyOn = false;
-      for (const p of sys.vpnProfiles) {
-        if (p.id === id) p.connected = !p.connected;
-        else p.connected = false;
-        if (p.connected) anyOn = true;
-      }
-      sys.vpn = anyOn;
+    case 'vpn_connect':
+      await sys.vpnConnect(String(m.id || ''));
       break;
-    }
     case 'bt_toggle':
-      sys.bluetoothEnabled = !sys.bluetoothEnabled;
+      await sys.btToggle();
       break;
-    case 'bt_connect': {
-      const id = String(m.id || '');
-      const dev = sys.bluetoothDevices.find((d) => d.id === id);
-      if (dev) dev.connected = !dev.connected;
+    case 'bt_connect':
+      await sys.btConnect(String(m.id || ''));
       break;
-    }
     case 'audio_sink': {
       const sink = String(m.sink || '') as AudioSinkId;
       if (sink === 'headphones' || sink === 'speakers' || sink === 'hdmi') {
         sys.activeSink = sink;
-        media.command({ cmd: 'audio_sink', sink });
+        await media.command({ cmd: 'audio_sink', sink });
       }
       break;
     }
@@ -795,10 +961,10 @@ function handleSysCmd(ws: WebSocket, m: Record<string, unknown>): void {
       else sys.switchDesktop(m.dir === 'prev' ? 'prev' : 'next');
       break;
     case 'desktop_overview':
-      sys.overview = !sys.overview;
+      sys.toggleOverview();
       break;
     case 'show_desktop':
-      sys.showDesktop = !sys.showDesktop;
+      sys.toggleShowDesktop();
       break;
     case 'window_focus':
       sys.focusWindow(String(m.id || ''));
@@ -837,18 +1003,22 @@ function handleSysCmd(ws: WebSocket, m: Record<string, unknown>): void {
     case 'tray_pause':
       sys.tray.paused = !sys.tray.paused;
       sys.tray.lastEvent = sys.tray.paused ? 'Controllo remoto in pausa' : 'Controllo remoto attivo';
+      for (const client of allClients) {
+        if (client.readyState === client.OPEN) {
+          client.send(
+            JSON.stringify({
+              t: 'hello',
+              input: REAL_HOST ? inputDev.ready && !sys.tray.paused : !sys.tray.paused,
+              error: sys.tray.paused ? 'Controllo in pausa dalla barra di sistema' : (REAL_HOST ? inputDev.error : null),
+              layout: sys.settings.keyboardLayout,
+            })
+          );
+        }
+      }
       break;
     case 'power_action': {
-      const act = String(m.action || '');
-      const labels: Record<string, string> = {
-        shutdown: 'Comando inviato: Spegni PC',
-        reboot: 'Comando inviato: Riavvia PC',
-        suspend: 'Comando inviato: Sospendi PC',
-        lock: 'Schermo bloccato',
-        logout: 'Chiusura sessione richiesta',
-      };
-      sys.tray.lastEvent = labels[act] || 'Azione energetica eseguita';
-      ws.send(JSON.stringify({ t: 'toast', msg: sys.tray.lastEvent }));
+      const msg = await sys.executePowerAction(String(m.action || ''));
+      ws.send(JSON.stringify({ t: 'toast', msg }));
       break;
     }
     case 'pres': {
@@ -884,6 +1054,46 @@ function handleSysCmd(ws: WebSocket, m: Record<string, unknown>): void {
   broadcastSys();
 }
 
+function dispatchTvCommand(profile: string, key: string): void {
+  const p = profile.toLowerCase();
+  if (key === 'playpause') {
+    if (p === 'youtube' || p === 'netflix') inputDev.key('space');
+    else media.command({ cmd: 'playpause' }).catch(() => {});
+    return;
+  }
+  if (key === 'volup') { inputDev.key('volumeup'); return; }
+  if (key === 'voldown') { inputDev.key('volumedown'); return; }
+  if (key === 'mute') { inputDev.key('mute'); return; }
+  if (key === 'fs') { inputDev.key('f'); return; }
+  if (key === 'subs') {
+    inputDev.key(p === 'vlc' ? 'v' : 'c');
+    return;
+  }
+  if (key === 'rw') {
+    inputDev.key(p === 'youtube' ? 'j' : 'left');
+    return;
+  }
+  if (key === 'ff') {
+    inputDev.key(p === 'youtube' ? 'l' : 'right');
+    return;
+  }
+  if (key === 'up' || key === 'down' || key === 'left' || key === 'right') {
+    inputDev.key(key);
+    return;
+  }
+  if (key === 'ok') {
+    inputDev.key(p === 'youtube' || p === 'netflix' ? 'k' : 'enter');
+    return;
+  }
+  if (key === 'back') {
+    inputDev.key('esc');
+    return;
+  }
+  if (key === 'menu') {
+    inputDev.key(p === 'vlc' ? 'm' : 'esc');
+  }
+}
+
 server.on('upgrade', (req, socket, head) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   if (url.pathname !== '/ws') {
@@ -906,14 +1116,18 @@ wss.on('connection', (ws) => {
   ws.send(
     JSON.stringify({
       t: 'hello',
-      input: !sys.tray.paused,
-      error: sys.tray.paused ? 'Controllo in pausa dalla barra di sistema' : null,
+      input: REAL_HOST ? inputDev.ready && !sys.tray.paused : !sys.tray.paused,
+      error: sys.tray.paused
+        ? 'Controllo in pausa dalla barra di sistema'
+        : REAL_HOST
+          ? inputDev.error
+          : null,
       layout: sys.settings.keyboardLayout,
     })
   );
-  ws.send(JSON.stringify({ t: 'sys', ...sys.getSnapshot() }));
+  ws.send(JSON.stringify({ t: 'sys', ...getSysPayload() }));
 
-  ws.on('message', (raw) => {
+  ws.on('message', async (raw) => {
     let msg: Record<string, unknown>;
     try {
       const parsed = JSON.parse(raw.toString());
@@ -925,15 +1139,42 @@ wss.on('connection', (ws) => {
 
     const t = String(msg.t || '');
 
-    if (t === 'clip_sub') {
+    if (t === 'move') {
+      if (!sys.tray.paused) inputDev.send({ t: 'move', dx: msg.dx, dy: msg.dy });
+    } else if (t === 'scroll') {
+      if (!sys.tray.paused) inputDev.send({ t: 'scroll', dx: msg.dx, dy: msg.dy });
+    } else if (t === 'btn') {
+      if (!sys.tray.paused) inputDev.send({ t: 'btn', b: msg.b, d: Boolean(msg.down ?? msg.d) });
+    } else if (t === 'click') {
+      if (!sys.tray.paused) inputDev.send({ t: 'click', b: msg.b });
+    } else if (t === 'key') {
+      if (!sys.tray.paused) {
+        inputDev.key(String(msg.k || ''), Array.isArray(msg.mods) ? msg.mods.map(String) : []);
+      }
+    } else if (t === 'combo') {
+      if (!sys.tray.paused) inputDev.combo(String(msg.c || ''));
+    } else if (t === 'text') {
+      if (sys.tray.paused) return;
+      const s = String(msg.s || '');
+      const mods = Array.isArray(msg.mods) ? msg.mods.map(String) : [];
+      if (mods.length > 0 && s.length === 1) {
+        inputDev.key(s, mods);
+      } else if (s) {
+        inputDev.text(s);
+      }
+      if (msg.fromScanner && s) {
+        ws.send(JSON.stringify({ t: 'toast', msg: `Digitato sul PC: ${s.slice(0, 40)}` }));
+      }
+    } else if (t === 'clip_sub') {
       clipSubs.add(ws);
+      if (REAL_HOST) await clip.syncFromHost();
       ws.send(JSON.stringify(clip.getPayload()));
     } else if (t === 'clip_unsub') {
       clipSubs.delete(ws);
     } else if (t === 'clip_clear') {
-      clip.clear();
+      await clip.clear();
     } else if (t === 'clip_push') {
-      clip.setText(String(msg.text || ''));
+      await clip.setText(String(msg.text || ''));
       ws.send(JSON.stringify({ t: 'toast', msg: 'Inviato agli appunti del PC' }));
     } else if (t === 'clip_paste') {
       const item = clip.get(String(msg.id ?? ''));
@@ -942,7 +1183,13 @@ wss.on('connection', (ws) => {
         return;
       }
       const mode = String(msg.mode || 'paste');
-      if (item.type === 'text') clip.setText(item.text);
+      if (item.type === 'text') await clip.setText(item.text);
+      else if (item.type === 'image' && item.imageBytes) clip.addImage(item.imageBytes, item.text, item.mime);
+
+      if (REAL_HOST && !sys.tray.paused) {
+        if (mode === 'paste') inputDev.combo('ctrl+v');
+        else if (mode === 'terminal') inputDev.combo('ctrl+shift+v');
+      }
       const reply =
         mode === 'copy'
           ? 'Copiato negli appunti del PC'
@@ -952,12 +1199,13 @@ wss.on('connection', (ws) => {
       ws.send(JSON.stringify({ t: 'toast', msg: reply }));
     } else if (t === 'media_sub') {
       mediaSubs.add(ws);
+      if (REAL_HOST) await media.refreshHost();
       ws.send(JSON.stringify({ t: 'media', ...media.getState() }));
     } else if (t === 'media_unsub') {
       mediaSubs.delete(ws);
     } else if (t === 'media_cmd') {
       try {
-        const st = media.command(msg);
+        const st = await media.command(msg);
         if (msg.cmd === 'audio_sink' && st.audioSink) {
           sys.activeSink = st.audioSink;
           broadcastSys();
@@ -966,9 +1214,13 @@ wss.on('connection', (ws) => {
         ws.send(JSON.stringify({ t: 'toast', msg: `Musica: ${(err as Error).message}`, bad: true }));
       }
     } else if (t === 'sys_sub') {
-      ws.send(JSON.stringify({ t: 'sys', ...sys.getSnapshot() }));
+      if (REAL_HOST) {
+        cachedRunningAppIds = catalog.detectRunningAppIds();
+        await sys.refreshHostState();
+      }
+      ws.send(JSON.stringify({ t: 'sys', ...getSysPayload() }));
     } else if (t === 'sys_cmd') {
-      handleSysCmd(ws, msg);
+      await handleSysCmd(ws, msg);
     } else if (t === 'desktop_switch') {
       const idx = sys.switchDesktop(msg.dir === 'prev' ? 'prev' : 'next');
       broadcastSys();
@@ -979,12 +1231,10 @@ wss.on('connection', (ws) => {
     } else if (t === 'tv_cmd') {
       const profile = String(msg.profile || 'VLC').toUpperCase();
       const key = String(msg.key || '');
-      ws.send(JSON.stringify({ t: 'toast', msg: `${profile}: ${key}` }));
-    } else if (t === 'text') {
-      const s = String(msg.s || '');
-      if (msg.fromScanner && s) {
-        ws.send(JSON.stringify({ t: 'toast', msg: `Digitato sul PC: ${s.slice(0, 40)}` }));
+      if (REAL_HOST && !sys.tray.paused) {
+        dispatchTvCommand(profile, key);
       }
+      ws.send(JSON.stringify({ t: 'toast', msg: `${profile}: ${key}` }));
     }
   });
 
@@ -992,13 +1242,80 @@ wss.on('connection', (ws) => {
     allClients.delete(ws);
     clipSubs.delete(ws);
     mediaSubs.delete(ws);
+    if (allClients.size === 0) {
+      inputDev.releaseAll();
+    }
   });
 });
 
-pdfStore.ensureReady().catch((err) => {
-  console.error('[pdf] errore inizializzazione:', err);
-});
+let sysPollTimer: NodeJS.Timeout | null = null;
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`DeskDeck server listening on http://0.0.0.0:${PORT} (PIN demo: ${pairing.pin})`);
+async function startServer() {
+  await inputDev.start();
+  await pdfStore.ensureReady().catch((err) => {
+    console.error('[pdf] errore inizializzazione:', err);
+  });
+
+  clip.start();
+  media.start();
+
+  if (REAL_HOST) {
+    cachedRunningAppIds = catalog.detectRunningAppIds();
+    await sys.refreshHostState();
+    sysPollTimer = setInterval(() => {
+      if (allClients.size > 0) {
+        cachedRunningAppIds = catalog.detectRunningAppIds();
+        sys.refreshHostState().then(broadcastSys).catch(() => {});
+      }
+    }, 5000);
+  }
+
+  server.listen(PORT, '0.0.0.0', async () => {
+    if (!REAL_HOST) {
+      console.log(`DeskDeck server listening on http://0.0.0.0:${PORT} (modalità anteprima/demo, PIN: ${pairing.pin})`);
+      return;
+    }
+
+    const lanIp = getLanIp();
+    const pairUrl = `http://${lanIp}:${PORT}/?pin=${pairing.pin}`;
+    console.log('');
+    console.log(`=== DeskDeck avviato su ${sys.settings.hostName} ===`);
+    console.log(`Indirizzo locale : http://${lanIp}:${PORT}`);
+    console.log(`PIN abbinamento  : ${pairing.pin}`);
+    console.log(`Config salvata   : ${config.file}`);
+    console.log('');
+
+    try {
+      const qrAscii = await QRCode.toString(pairUrl, {
+        type: 'terminal',
+        small: true,
+        color: LIGHT_QR ? { dark: '#ffffff', light: '#000000' } : { dark: '#000000', light: '#ffffff' },
+      });
+      console.log(qrAscii);
+    } catch {
+      console.log(`Apri dal telefono: ${pairUrl}`);
+    }
+
+    const notifyBin = whichCmd('notify-send');
+    if (notifyBin) {
+      runCmd(notifyBin, ['DeskDeck attivo', `Indirizzo: http://${lanIp}:${PORT}\nPIN: ${pairing.pin}`], 1500).catch(() => {});
+    }
+  });
+}
+
+function shutdown() {
+  if (sysPollTimer) clearInterval(sysPollTimer);
+  clip.stop();
+  media.stop();
+  inputDev.stop();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 1000).unref();
+}
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+startServer().catch((err) => {
+  console.error('[DeskDeck] errore fatale avvio:', err);
+  process.exit(1);
 });

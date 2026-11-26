@@ -25,5 +25,5 @@ test('PdfStore signs single and multiple PDFs in batch', async () => {
   assert.ok(batchResults[1].name.endsWith('-firmato.pdf'));
 
   const dl = await pdfs.getDownload(batchResults[0].id);
-  assert.ok(dl && dl.bytes.byteLength > 500);
+  assert.ok(dl && dl.bytes && dl.bytes.byteLength > 500);
 });

@@ -1,4 +1,8 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { isRealHost } from './linuxEnv.js';
 
 export interface SignatureItem {
   id: string;
@@ -48,6 +52,60 @@ function cleanName(name: string, fallback: string): string {
 export class SignatureStore {
   private items: SignatureItem[] = [];
   private images = new Map<string, Buffer>();
+  private readonly storeDir: string | null;
+
+  constructor(customDir?: string, realMode = isRealHost()) {
+    this.storeDir = customDir
+      ? customDir
+      : realMode
+        ? path.join(os.homedir(), '.config', 'deskdeck', 'signatures')
+        : null;
+    if (this.storeDir) {
+      this.loadFromDisk();
+    }
+  }
+
+  private loadFromDisk(): void {
+    if (!this.storeDir) return;
+    try {
+      const idxFile = path.join(this.storeDir, 'index.json');
+      if (!fs.existsSync(idxFile)) return;
+      const parsed = JSON.parse(fs.readFileSync(idxFile, 'utf8'));
+      if (!Array.isArray(parsed)) return;
+      for (const entry of parsed) {
+        if (!entry || typeof entry !== 'object' || !entry.id) continue;
+        const sid = String(entry.id).replace(/[^a-f0-9]/gi, '');
+        if (!sid) continue;
+        const imgPath = path.join(this.storeDir, `${sid}.png`);
+        if (!fs.existsSync(imgPath)) continue;
+        const raw = fs.readFileSync(imgPath);
+        const { w, h } = pngSize(raw);
+        this.items.push({
+          id: sid,
+          name: cleanName(String(entry.name || ''), 'Firma'),
+          created: Number(entry.created) || Math.floor(Date.now() / 1000),
+          w,
+          h,
+        });
+        this.images.set(sid, raw);
+      }
+    } catch {
+      // ignore corrupted index
+    }
+  }
+
+  private saveIndex(): void {
+    if (!this.storeDir) return;
+    try {
+      fs.mkdirSync(this.storeDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(this.storeDir, 'index.json'), JSON.stringify(this.items, null, 2), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+    } catch {
+      // ignore disk write error
+    }
+  }
 
   list(): SignatureItem[] {
     return this.items.map((i) => ({ ...i }));
@@ -68,8 +126,13 @@ export class SignatureStore {
       w,
       h,
     };
+    if (this.storeDir) {
+      fs.mkdirSync(this.storeDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(this.storeDir, `${sid}.png`), raw, { mode: 0o600 });
+    }
     this.items.push(item);
     this.images.set(sid, raw);
+    this.saveIndex();
     return { ...item };
   }
 
@@ -77,6 +140,7 @@ export class SignatureStore {
     const item = this.items.find((i) => i.id === sid);
     if (!item) return null;
     item.name = cleanName(name, item.name);
+    this.saveIndex();
     return { ...item };
   }
 
@@ -85,6 +149,14 @@ export class SignatureStore {
     if (idx === -1) return false;
     this.items.splice(idx, 1);
     this.images.delete(sid);
+    if (this.storeDir) {
+      try {
+        fs.unlinkSync(path.join(this.storeDir, `${sid}.png`));
+      } catch {
+        // ignore missing file
+      }
+      this.saveIndex();
+    }
     return true;
   }
 

@@ -1,0 +1,966 @@
+Mi é venuto in mente che potremmo ricostruire un'app con le funzioni specificate sotto ma compatibile con Linux, in particolare Debian. é possibile? Farai tutto tu, a partire dagli strumenti da usare. In pratica tu mi dai le indicazioni, il codice e i file e io eseguo sul mio pc.
+Ti spiego: é un software che permette di avere su un tavolo tipo stream deck tutte le app che scegli di avere. Se clicco su una specifica app, questa si avvia sul pc. Altre funzioni sono:
+- Touchpad dal telefono verso il pc.
+- Tastiera
+- La clipboard del pc, visibile dal telefono e quando clicco il testo copiato, lo inserisce nel pc, come se stessi premendo CTRL+V
+- Possibilità di firmare dal telefono e portarla su un file pdf sul pc.
+- Possibilità di collegare i due dispositivi via USB, oltre che via wifi
+
+Sì, è fattibile, e conviene farlo come web app: sul telefono non installi nulla, apri una pagina nel browser (salvabile come PWA a schermo intero) e sul PC gira un piccolo server.
+
+Architettura
+
+Sul PC (Debian): un server Python (FastAPI + WebSocket) che:
+
+legge i file .desktop di sistema per elencare le app e le loro icone, e le avvia con gtk-launch o subprocess;
+simula mouse e tastiera tramite uinput (libreria python-evdev). Funziona sia su X11 sia su Wayland, mentre xdotool funzionerebbe solo su X11. Servirà una regola udev per i permessi;
+legge e scrive la clipboard con wl-clipboard (Wayland) o xclip (X11);
+inserisce una firma in un PDF con PyMuPDF.
+
+Sul telefono: una pagina HTML/JS con:
+
+una griglia di app tipo Stream Deck;
+un'area touchpad (movimento, tap per il click, due dita per scroll e tasto destro);
+una tastiera;
+la lista della clipboard del PC (un tap incolla nel PC, copiando il testo e premendo Ctrl+V);
+un canvas per disegnare la firma, inviata come PNG trasparente.
+
+Firma su PDF: scegli il PDF sul PC, la pagina ti mostra l'anteprima (con pdf.js), tocchi dove va la firma, la trascini e la ridimensioni, e il server salva una copia firmata.
+
+Connessione:
+
+Wi-Fi: apri l'URL mostrato in un QR code sul PC, con PIN di abbinamento. Il PC controlla la tastiera, quindi la sicurezza non è opzionale.
+USB:
+Android: adb reverse tcp:8000 tcp:8000, poi il telefono apre localhost:8000.
+iPhone: USB tethering (Hotspot personale), con il driver ipheth già presente in Debian.
+Piano a fasi
+Server, pagina base, abbinamento con PIN e griglia app con avvio.
+Touchpad e tastiera (uinput).
+Clipboard.
+Firma su PDF.
+USB e, se vuoi, avvio automatico come servizio systemd.
+
+Ogni fase la consegno con comandi di installazione, codice e istruzioni di test, così verifichi i passi uno alla volta.
+
+Per partire mi serve una cosa, perché cambia alcune scelte tecniche: che versione di Debian e quale ambiente grafico usi (GNOME, KDE, altro), e se la sessione è Wayland o X11? Puoi controllarlo con echo $XDG_SESSION_TYPE. Dimmi anche se il telefono è Android o iPhone.
+
+_,met$$$$$gg.          
+simo
+@
+simo-debian
+     ,g$$$$$$$$$$$$$$$P.       
+----------------
+   ,g$$P""       """Y$$.".     
+OS
+: Debian GNU/Linux 13 (trixie) x86_64
+  ,$$P'              $$$.     
+Host
+: HP Laptop 15s-fq5xxx
+',$$P       ,ggs.     $$b:    
+Kernel
+: Linux 6.12.113+deb13-amd64
+d$$'     ,$P"'   
+.
+    $$$     
+Uptime
+: 24 mins
+ $$P      d$'     
+,
+    $$P     
+Packages
+: 3634 (dpkg), 26 (flatpak), 4 (snap)
+ $$:      $$.   
+-
+    ,d$$'     
+Shell
+: zsh 5.9
+ $$;      Y$b._   _,d$P'       
+Display (PHLC32D)
+: 1920x1080 @ 100 Hz in 24" [External] *
+$.    
+.
+"Y$$$$P"'
+ $$b      
+"-.__               Display (AUO499F)
+: 1920x1080 @ 60 Hz in 16" [Built-in]
+Y$$b                        
+DE
+: KDE Plasma 6.3.6
+   Y$$.                       
+WM
+: KWin (Wayland)
+     $$b.                     
+WM Theme
+: Klassy
+       Y$$b.                  
+Theme
+: Klassy (BreezeLight) [Qt], Adwaita-dark [GTK2/3/4]
+      "Y$b._
+             """"             
+Icons
+: YAMIS [Qt], YAMIS [GTK2/3/4]
+Font
+: Noto Sans (10pt) [Qt], Noto Sans (10pt) [GTK2/3/4]
+Cursor
+: Bibata-Modern-Ice (28px)
+Terminal
+: ghostty 1.4.0
+Terminal Font
+: JetBrainsMono Nerd Font (13pt)
+CPU
+: 12th Gen Intel(R) Core(TM) i5-1235U (12) @ 4.40 GHz
+GPU
+: Intel Iris Xe Graphics @ 1.20 GHz [Integrated]
+Memory
+: 5.74 GiB / 15.30 GiB (
+38%
+)
+Swap
+: 0 B / 18.00 GiB (
+0%
+)
+Disk (/)
+: 75.31 GiB / 136.58 GiB (
+55%
+) - ext4
+Local IP (wlo1)
+: 192.168.0.20/24
+Battery (Primary)
+:
+81%
+ [Discharging]
+Locale
+: C.UTF-8
+
+Il telefono è Android, Google Pixel 10a. Partiamo con la fase 1.
+
+Ho preparato la Fase 1 in deskdeck.zip. Ho provato in un ambiente di test la scansione delle app, la scelta delle icone e l'avvio. Il server FastAPI e l'interfaccia web non li ho potuti far girare, quindi i primi errori, se ci sono, usciranno sul tuo PC.
+
+Installazione
+
+Nel terminale, dalla cartella dove hai scaricato lo zip:
+
+bash
+unzip deskdeck.zip -d ~/
+cd ~/deskdeck
+./setup.sh
+./run.sh
+
+setup.sh installa python3-venv e libglib2.0-bin (serve il comando gio per avviare le app), crea un ambiente virtuale e installa FastAPI, uvicorn e qrcode. Lo sudo ti chiederà la password una volta.
+
+Primo abbinamento
+Con ./run.sh compare nel terminale un QR code, con l'indirizzo (per te http://192.168.0.20:8000) e un PIN a 6 cifre.
+Sul Pixel inquadra il QR con la fotocamera (telefono e PC sulla stessa rete Wi-Fi). La pagina si apre e si abbina da sola.
+Se il QR non si legge, perché il terminale ha lo sfondo scuro o chiaro, prova ./run.sh --light. In alternativa apri l'indirizzo a mano e scrivi il PIN.
+Il deck all'inizio è vuoto. Tocca Scegli app, spunta quelle che vuoi e premi Fatto.
+Un tap su un tasto avvia l'app sul PC.
+Cosa fa
+Abbinamento: il telefono riceve un cookie di 12 mesi e resta collegato. Il PIN cambia dopo ogni abbinamento riuscito e dopo 5 errori, quindi non si può indovinare. Per un secondo telefono guardi il nuovo QR nel terminale.
+App: legge i file .desktop di sistema, utente, Flatpak e Snap, e usa le icone del tema che stai usando (YAMIS, letto da kdeglobals).
+Dati salvati: app scelte e dispositivi abbinati stanno in ~/.config/deskdeck/config.json, leggibile solo da te.
+Da sapere
+Il traffico in Wi-Fi è HTTP semplice, quindi il cookie potrebbe essere letto da qualcuno sulla tua rete. Su una rete di casa è accettabile. Se vuoi, in una fase successiva aggiungo HTTPS.
+Devi lanciare ./run.sh dalla sessione grafica (Ghostty va bene), perché le app si avviano con le variabili della tua sessione Wayland.
+Se hai un firewall attivo (ufw), apri la porta con sudo ufw allow 8000/tcp.
+I nomi delle app sono in italiano dove il .desktop lo prevede. Per cambiare lingua usa DECKDECK_LANG=en ./run.sh.
+Non ho ancora messo il riordino dei tasti: le app compaiono nell'ordine in cui le spunti. Posso aggiungerlo più avanti.
+
+Provalo e dimmi cosa vedi: quante app trova, se le icone sono corrette e se l'avvio funziona. Se compare un errore, incollami l'output del terminale. Quando va tutto bene passiamo alla Fase 2, touchpad e tastiera, che richiede la configurazione di uinput (una regola udev per i permessi).
+
+Deskdeck
+ZIP
+
+ok sono riuscito a selezionare le app dal telefono ma queste non si avviano proprio sul pc. Sul telefono dice avviata anche se non è vero!
+
+Il messaggio "avviata" era troppo ottimista: il server lo mostrava anche quando gio launch terminava senza errori ma l'app non partiva. In più scartava ogni messaggio d'errore, quindi non vediamo cosa succede.
+
+La causa non la conosco ancora. Ti do una modifica che stampa nel terminale cosa viene eseguito e permette di provare un metodo alternativo (avvio diretto del comando dell'app).
+
+1. Sostituisci la funzione di avvio
+
+Dalla cartella ~/deskdeck:
+
+bash
+sed -i '/^def launch(/,$d' deskdeck/apps.py
+cat >> deskdeck/apps.py <<'EOF'
+def _run_gio(cmd):
+    """Esegue gio e cattura l'output (gio termina in fretta)."""
+    import tempfile
+    with tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=err, stderr=err, start_new_session=True)
+        try:
+            rc = p.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            threading.Thread(target=p.wait, daemon=True).start()
+            rc = None
+        err.seek(0)
+        return rc, err.read().decode(errors="replace").strip()
+
+
+def launch(app: App):
+    """Avvia l'app. DECKDECK_LAUNCH=gio|exec forza un metodo, altrimenti prova gio e poi exec."""
+    mode = os.environ.get("DECKDECK_LAUNCH", "auto")
+    gio = shutil.which("gio")
+    if gio and mode != "exec":
+        cmd = [gio, "launch", str(app.path)]
+        rc, out = _run_gio(cmd)
+        print(f"[avvio] {' '.join(cmd)} -> codice={rc} output={out!r}", flush=True)
+        if rc in (None, 0) and not out:
+            return
+        if mode == "gio":
+            raise RuntimeError(out or f"gio ha restituito il codice {rc}")
+        print("[avvio] gio non riuscito, provo il comando diretto", flush=True)
+    cmd = _manual_cmd(app.exec)
+    print(f"[avvio] comando diretto: {cmd} (cartella: {app.workdir})", flush=True)
+    try:
+        p = subprocess.Popen(cmd, cwd=app.workdir, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        raise RuntimeError(f"Impossibile avviare {app.name}: {e}")
+    try:
+        rc = p.wait(timeout=1.5)
+    except subprocess.TimeoutExpired:
+        threading.Thread(target=p.wait, daemon=True).start()
+        return
+    if rc != 0:
+        raise RuntimeError(f"{app.name} si è chiusa subito (codice {rc})")
+EOF
+2. Prova i due metodi
+
+Riavvia ./run.sh, tocca un'app dal telefono e guarda cosa compare nel terminale. Se non parte, riprova forzando l'avvio diretto:
+
+bash
+DECKDECK_LAUNCH=exec ./run.sh
+3. Dimmi cosa vedi
+
+Mi servono:
+
+le righe [avvio] ... che compaiono nel terminale;
+quale app hai provato (Firefox, Dolphin, un'app Flatpak?);
+se con DECKDECK_LAUNCH=exec l'app parte.
+
+In parallelo, per escludere problemi di sistema, lancia a mano nel terminale:
+
+bash
+gio launch /usr/share/applications/org.kde.dolphin.desktop; echo "codice: $?"
+
+Se anche questo non apre nulla, il problema è gio e basta cambiare metodo di avvio. Se invece funziona, il problema è nel modo in cui il server lo lancia, e dai log capiamo dove.
+
+➜  deskdeck git:(master) ✗ ./run.sh
+DeskDeck: 96 app trovate. Dispositivi già abbinati: 2
+
+Per abbinare un telefono inquadra il QR code (stessa rete Wi-Fi):
+
+█▀▀▀▀▀▀▀███▀███▀██▀█▀██▀▀▀▀▀▀▀█
+█ █▀▀▀█ █▄█ ▄▀▄█▀█▀██ █ █▀▀▀█ █
+█ █   █ █▀▀▄▀  ██ ▄▀█▄█ █   █ █
+█ ▀▀▀▀▀ █▀█▀█▀█ ▄ █▀▄▀█ ▀▀▀▀▀ █
+█▀█▀█▀█▀██▄▄█ ██▄▀▄▄▄▀███▀██▀██
+█▀▀██ ▄▀█▀█▀ █▄▀  ▀▀▀█ ▄▀▀▄▀▀ █
+█▀▀ ██▄▀█ █▄▀ ▄ ▀  ▄▄▄ ▄ ▀▄█ ▀█
+█ ▄ ▀▄█▀▀▀▀▀█ ▀▄▄▀▄ ▄▀ ▀  ▄▀▀ █
+█▄▀█▀▄▀▀██ ▀▄███▄▀▀▄▄▀▀█ █▄▄ ▀█
+█▀▄▄  ▄▀▀██ ██▄▀▀██▀▄▀██ ▄▀▄▀ █
+█▀▄█▀▀▄▀ ▄ █▀▀▄ ▄█▀  ▀▀▀▀ █▄▄██
+█▀▀▀▀▀▀▀█▄ ▀▀█▀▄▀██▀  █▀█ ▀█  █
+█ █▀▀▀█ █▀▄ ▀▄██ ▀▀ █ ▀▀▀ ▀▄ ▀█
+█ █   █ █▀ █▄██▀ ▄█ █▀▄▀▀▀▄█▄▀█
+█ ▀▀▀▀▀ █▀▀ █▄█ ▄▀█    ▀  ▄▀ ▀█
+▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+
+  Indirizzo: http://192.168.0.20:8000
+  PIN:       570964
+
+[avvio] /usr/bin/gio launch /usr/share/applications/onlyoffice-desktopeditors.desktop -> codice=0 output=''
+[avvio] /usr/bin/gio launch /var/lib/flatpak/exports/share/applications/app.zen_browser.zen.desktop -> codice=0 output=''
+^C%                                                                                                    ➜  deskdeck git:(master) ✗ DECKDECK_LAUNCH=exec ./run.sh
+DeskDeck: 96 app trovate. Dispositivi già abbinati: 2
+
+Per abbinare un telefono inquadra il QR code (stessa rete Wi-Fi):
+
+█▀▀▀▀▀▀▀█▀▀███▀▀▀██████▀▀▀▀▀▀▀█
+█ █▀▀▀█ █▀▄ ▄▀▀█▄█▄█  █ █▀▀▀█ █
+█ █   █ ██▄ ▀███  ▀▀ ▄█ █   █ █
+█ ▀▀▀▀▀ █ █ █ ▄ █ ▄▀█▀█ ▀▀▀▀▀ █
+█▀█▀███▀▀█▀ ▀▀ █▀▀▀▄▀▀██▀██▀█▀█
+█ ▀ █▄▄▀▄█  █▄▀▀█ ▄▀▄██▄▄▀▀▀▄ █
+█▀▀▄▀▄ ▀▀█▄█▄▄▀ ▄ █▄▀▄█▄█▀▀██▀█
+█    ▄█▀▄   ▀ ▄▄▀▀▀ ▀▀█▀█ ▀▀▄ █
+█▄█▄ ▄█▀██▀ ▄█ █▀█▄▄▀▀▄███▀▄█▀█
+█▀   ▄▄▀▀ █ ▀█▀▀▄█ ▀▀▀ ██▄▄▄▄ █
+█▀▀ █ █▀▀▀▀█▀█▀ ▀▀▄ █▀ ▀   ▄▀██
+█▀▀▀▀▀▀▀█  ██▄▄▄█▄▀ █ █▀█ ▄██ █
+█ █▀▀▀█ ██▀███ █▀▀▄   ▀▀▀ ▄▄█▀█
+█ █   █ █▀█▀  ▀█▄█ ▀ ▀▀▀▄▀▀█▀▀█
+█ ▀▀▀▀▀ █▀▄ ▀ ▀ ██▄ █ █▀█ ▀▀█▀█
+▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+
+  Indirizzo: http://192.168.0.20:8000
+  PIN:       657486
+
+[avvio] comando diretto: ['/usr/bin/onlyoffice-desktopeditors'] (cartella: None)
+[avvio] comando diretto: ['/usr/bin/flatpak', 'run', '--branch=stable', '--arch=x86_64', '--command=launch-script.sh', '--file-forwarding', 'app.zen_browser.zen', '@@u', '@@'] (cartella: None)
+^C%                                                                                                    ➜  deskdeck git:(master) ✗ gio launch /usr/share/applications/org.kde.dolphin.desktop; echo "codice: $?"
+codice: 0
+➜  deskdeck git:(master) ✗ qt.qpa.xcb: could not connect to display
+qt.qpa.plugin: From 6.5.0, xcb-cursor0 or libxcb-cursor0 is needed to load the Qt xcb platform plugin.
+qt.qpa.plugin: Could not load the Qt platform plugin "xcb" in "" even though it was found.
+This application failed to start because no Qt platform plugin could be initialized. Reinstalling the application may fix this problem.
+
+Available platform plugins are: vnc, eglfs, vkkhrdisplay, minimal, wayland, xcb, minimalegl, wayland-egl, offscreen, linuxfb.+
+
+Dal log si vede che gio launch lavora bene: restituisce codice 0, ma l'app parte e subito dopo si chiude. Per questo il telefono dice "avviata" mentre sul PC non succede nulla: gio ha fatto il suo lavoro, ma l'app muore dopo.
+
+Il messaggio che è comparso dopo il tuo test con Dolphin lo spiega:
+
+qt.qpa.xcb: could not connect to display
+
+L'app ha cercato di aprirsi con X11 (xcb) e non ha trovato nessun display. Su Wayland dovrebbe usare wayland, quindi nell'ambiente della shell dove lanci ./run.sh manca qualcosa. L'errore è uscito solo nel test manuale perché il server scartava l'output delle app avviate. Non so ancora cosa manchi, e ti chiedo di controllarlo.
+
+Diagnostica
+
+Nel terminale dove lanci ./run.sh, esegui:
+
+bash
+echo "--- shell ---"
+env | grep -E '^(DISPLAY|WAYLAND_DISPLAY|QT_QPA_PLATFORM|XDG_SESSION_TYPE|XDG_RUNTIME_DIR|XDG_CURRENT_DESKTOP)='
+echo "--- sessione utente (systemd) ---"
+systemctl --user show-environment | grep -E '^(DISPLAY|WAYLAND_DISPLAY|QT_QPA_PLATFORM|XDG_SESSION_TYPE)='
+echo "--- prova diretta ---"
+dolphin
+
+Poi dimmi:
+
+l'output dei primi due blocchi;
+se lanciando dolphin a mano la finestra si apre.
+Cosa cerco
+Se nella shell manca WAYLAND_DISPLAY ma c'è nella sessione systemd, correggo il server perché copi quelle variabili. È il caso più probabile e la modifica è piccola.
+Se c'è QT_QPA_PLATFORM=xcb impostato da qualche tua configurazione, è quello a forzare X11 e va tolto o gestito.
+Se tutto è a posto e dolphin si apre, il problema sta nel modo in cui il server avvia le app e lo cerchiamo lì.
+
+Intanto cambio anche il messaggio sul telefono, che diventerà "Richiesta inviata" invece di "avviata", perché da gio non si può sapere se l'app è poi partita davvero. Aggiungo anche un file di log con gli errori delle app, così non li perdiamo.
+
+➜  
+deskdeck
+git:(
+master
+) 
+✗
+echo
+"--- shell ---"
+env
+ |
+grep
+ -E
+'^(DISPLAY|WAYLAND_DISPLAY|QT_QPA_PLATFORM|XDG_SESSION_TYPE|XDG_RUNTIME_DIR|XDG_CURRENT_DESKTOP)='
+echo
+"--- sessione utente (systemd) ---"
+systemctl
+ --user show-environment |
+grep
+ -E
+'^(DISPLAY|WAYLAND_DISPLAY|QT_QPA_PLATFORM|XDG_SESSION_TYPE)='
+echo
+"--- prova diretta ---"
+dolphin
+
+--- shell ---
+XDG_RUNTIME_DIR=
+/run/user/1000
+--- sessione utente (systemd) ---
+DISPLAY=
+:1
+WAYLAND_DISPLAY=
+wayland-0
+XDG_SESSION_TYPE=
+wayland
+--- prova diretta ---
+qt.qpa.xcb: could not connect to display 
+qt.qpa.plugin: From 6.5.0, xcb-cursor0 or libxcb-cursor0 is needed to load the Qt xcb platform plugin.
+qt.qpa.plugin: Could not load the Qt platform plugin "xcb" in "" even though it was found.
+This application failed to start because no Qt platform plugin could be initialized. Reinstalling the application may fix this problem.
+
+Available platform plugins are: vnc, eglfs, vkkhrdisplay, minimal, wayland, xcb, minimalegl, wayland-egl, offscreen, linuxfb.
+
+[1]    103862 IOT instruction (core dumped)  dolphin
+
+Il problema è questo: nella shell dove lanci ./run.sh mancano WAYLAND_DISPLAY, DISPLAY e XDG_SESSION_TYPE. Nella sessione systemd invece ci sono (wayland-0, :1, wayland). Le app avviate dal server ereditano un ambiente senza display e crollano subito, come il tuo dolphin con il core dump. Non so perché Ghostty non le passi alla shell. Non serve scoprirlo: il server può leggerle da systemd e usarle al posto della shell.
+
+Correzione
+
+Dalla cartella ~/deskdeck:
+
+bash
+cat > deskdeck/__init__.py <<'EOF'
+"""Importa le variabili della sessione grafica se la shell non le ha."""
+import os
+import subprocess
+from pathlib import Path
+
+_VARS = ("WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP",
+         "XDG_SESSION_DESKTOP", "DBUS_SESSION_BUS_ADDRESS", "XDG_DATA_DIRS")
+
+
+def _import_session_env():
+    imported = []
+    try:
+        out = subprocess.run(["systemctl", "--user", "show-environment"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    for line in out.splitlines():
+        key, _, val = line.partition("=")
+        if key in _VARS and val and not os.environ.get(key):
+            os.environ[key] = val
+            imported.append(key)
+    if not os.environ.get("WAYLAND_DISPLAY") and os.environ.get("XDG_RUNTIME_DIR"):
+        socks = [s for s in sorted(Path(os.environ["XDG_RUNTIME_DIR"]).glob("wayland-[0-9]*"))
+                 if not s.name.endswith(".lock")]
+        if socks:
+            os.environ["WAYLAND_DISPLAY"] = socks[0].name
+            imported.append("WAYLAND_DISPLAY")
+    return imported
+
+
+IMPORTED_ENV = _import_session_env()
+EOF
+
+python3 - <<'PY'
+from pathlib import Path
+p = Path("deskdeck/__main__.py")
+s = p.read_text()
+s = s.replace("from . import server\n", "from . import IMPORTED_ENV, server\n")
+s = s.replace("    n = server.catalog.scan()\n",
+              "    n = server.catalog.scan()\n    print(f\"Variabili di sessione importate: {IMPORTED_ENV or 'nessuna'}\")\n")
+p.write_text(s)
+PY
+
+# messaggio onesto sul telefono
+sed -i 's/`${a.name} avviata`/`Richiesta inviata: ${a.name}`/' deskdeck/static/app.js
+
+# avvio con log persistente degli errori delle app
+sed -i '/^def _run_gio(/,$d' deskdeck/apps.py
+cat >> deskdeck/apps.py <<'EOF'
+LOG = Path.home() / ".cache" / "deskdeck" / "apps.log"
+
+
+def _run_gio(cmd):
+    """Esegue gio; l'output (anche delle app avviate) finisce in ~/.cache/deskdeck/apps.log."""
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOG, "ab+") as f:
+        f.write(f"\n=== {' '.join(cmd)} ===\n".encode())
+        f.flush()
+        start = f.tell()
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=f, start_new_session=True)
+        try:
+            rc = p.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            threading.Thread(target=p.wait, daemon=True).start()
+            rc = None
+        f.seek(start)
+        out = f.read().decode(errors="replace").strip()
+    return rc, out
+
+
+def launch(app: App):
+    """Avvia l'app. DECKDECK_LAUNCH=gio|exec forza un metodo, altrimenti gio e poi comando diretto."""
+    mode = os.environ.get("DECKDECK_LAUNCH", "auto")
+    gio = shutil.which("gio")
+    if gio and mode != "exec":
+        cmd = [gio, "launch", str(app.path)]
+        rc, out = _run_gio(cmd)
+        print(f"[avvio] {' '.join(cmd)} -> codice={rc}", flush=True)
+        if out:
+            print(out[-500:], flush=True)
+        if rc in (None, 0):
+            return
+        if mode == "gio":
+            raise RuntimeError(out or f"gio ha restituito il codice {rc}")
+        print("[avvio] gio non riuscito, provo il comando diretto", flush=True)
+    cmd = _manual_cmd(app.exec)
+    print(f"[avvio] comando diretto: {cmd}", flush=True)
+    try:
+        p = subprocess.Popen(cmd, cwd=app.workdir, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        raise RuntimeError(f"Impossibile avviare {app.name}: {e}")
+    try:
+        rc = p.wait(timeout=1.5)
+    except subprocess.TimeoutExpired:
+        threading.Thread(target=p.wait, daemon=True).start()
+        return
+    if rc != 0:
+        raise RuntimeError(f"{app.name} si è chiusa subito (codice {rc})")
+EOF
+
+python3 -m py_compile deskdeck/*.py && echo "sintassi ok"
+Prova
+Riavvia ./run.sh. Subito dopo il conteggio delle app deve comparire una riga come Variabili di sessione importate: ['WAYLAND_DISPLAY', 'DISPLAY', 'XDG_SESSION_TYPE', ...].
+Dal telefono tocca Dolphin o un'altra app e guarda se la finestra si apre.
+Se non parte, incollami le righe [avvio] ... e il contenuto di ~/.cache/deskdeck/apps.log.
+
+Il toast sul telefono ora dice "Richiesta inviata", perché gio non può sapere se l'app resterà aperta. Per avere un feedback vero (app avviata o no) potrei in futuro controllare che il processo sia ancora attivo dopo un paio di secondi. Prima vediamo se l'avvio funziona.
+
+FUNZIONA!!! Procedi con lo step 2.
+
+Ho preparato l'aggiornamento per touchpad e tastiera in deskdeck-fase2.zip. Ho provato la logica dei tasti con un dispositivo simulato, ma l'input vero (uinput) e le gesture sul telefono non li ho potuti provare, quindi i primi test sono tuoi.
+
+Lo zip contiene solo i file nuovi o modificati. Non tocca apps.py, __init__.py e __main__.py, quindi le correzioni della fase precedente restano al loro posto.
+
+1. Installazione
+
+Dalla cartella dove hai scaricato lo zip:
+
+bash
+unzip -o deskdeck-fase2.zip -d ~/
+cd ~/deskdeck
+sudo apt install -y build-essential python3-dev wl-clipboard
+.venv/bin/pip install evdev
+./setup-uinput.sh
+build-essential e python3-dev servono a compilare evdev. wl-clipboard serve per i caratteri che il layout non sa digitare, e lo riuserò per gli appunti.
+setup-uinput.sh carica il modulo uinput all'avvio e crea una regola che permette al tuo utente di creare mouse e tastiera virtuali. Alla fine deve stampare OK: /dev/uinput è scrivibile dal tuo utente. Se stampa ATTENZIONE, esci e rientra dalla sessione e riprova.
+2. Prova senza telefono
+bash
+.venv/bin/python -m deskdeck.selftest
+
+Clicca prima in una casella di testo (un editor, per esempio). Dopo 4 secondi il cursore deve disegnare un piccolo quadrato e deve comparire il testo ciao, è così! @ # [] {} € perché. Se i simboli escono diversi da quelli attesi, il layout rilevato è sbagliato.
+
+3. Prova dal telefono
+
+Avvia ./run.sh. Dovresti vedere [input] mouse e tastiera virtuali attivi (layout tastiera: it). Se c'è scritto us e la tua tastiera è italiana, forzalo con DECKDECK_LAYOUT=it ./run.sh.
+
+Ricarica la pagina sul telefono. La barra in basso ha ora tre sezioni:
+
+Touchpad: un dito sposta il puntatore. Un tocco è clic sinistro. Un tocco con due dita è clic destro e con tre è clic centrale. Due dita che scorrono muovono la rotella. Un tocco seguito subito da un secondo tocco tenuto premuto trascina. Sotto ci sono i tre pulsanti e due impostazioni (velocità e scorrimento naturale), salvate sul telefono.
+Tastiera:
+Tocca il campo in alto e scrivi con la tastiera normale del Pixel: quello che digiti arriva sul PC, compresi i suggerimenti e le correzioni di Gboard.
+Ctrl, Alt, Maiusc e Super si attivano con un tocco e valgono per il tasto successivo.
+Ci sono anche frecce, Esc, Tab, Canc, Home, Fine, Pag ↑ e Pag ↓, le scorciatoie (Copia, Incolla, Taglia, Annulla, Alt+Tab, Chiudi finestra) e i controlli multimediali.
+Le frecce, Canc, ⌫ e i tasti del volume si ripetono tenendoli premuti.
+Il pallino accanto al nome del PC è verde quando la connessione è attiva. Se mouse e tastiera virtuali non sono disponibili, compare un avviso rosso con il motivo.
+Limiti da conoscere
+I caratteri che il layout non produce (emoji, lettere maiuscole accentate come «È») vengono incollati tramite appunti con Ctrl+V. Questo sovrascrive il contenuto degli appunti del PC, e nei terminali serve Ctrl+Maiusc+V.
+Le tabelle dei simboli per il layout italiano le ho scritte a memoria. Il selftest serve proprio a controllarle: se qualche simbolo esce sbagliato dimmi quale e lo correggo.
+Il testo digitato dalla tastiera del telefono non è mai ripetuto sullo schermo del telefono, perché nel campo si vede solo il cursore.
+
+Dimmi com'è andata: cosa fa il selftest, se il touchpad risponde bene e quali tasti o simboli escono sbagliati. Poi passiamo alla Fase 3, gli appunti del PC.
+
+Deskdeck fase2
+ZIP
+
+➜  
+deskdeck
+git:(
+master
+) 
+✗
+sudo
+apt
+ install -y build-essential python3-dev wl-clipboard
+.venv/bin/pip
+ install evdev
+./setup-uinput.sh
+
+build-essential is already the newest version (12.12).
+python3-dev is already the newest version (3.13.5-1).
+wl-clipboard is already the newest version (2.2.1-2).
+The following packages were automatically installed and are no longer required:
+  chromium-sandbox   liburing2
+  ethtool            libusbredirparser1t64
+  hdparm             libutf8proc3
+  ibverbs-providers  libvdeplug2t64
+  ipxe-qemu          libvirglrenderer1
+  libaio1t64         linux-headers-6.12.107+deb13-amd64
+  libblkio1          linux-headers-6.12.107+deb13-common
+  libcacard0         linux-headers-6.12.96+deb13-amd64
+  libcapstone5       linux-headers-6.12.96+deb13-common
+  libdaxctl1         linux-image-6.12.107+deb13-amd64
+  libexecs1          linux-image-6.12.96+deb13-amd64
+  libfcft4t64        linux-kbuild-6.12.107+deb13
+  libfdt1            linux-kbuild-6.12.96+deb13
+  libgfapi0          ncurses-term
+  libgfrpc0          ovmf
+  libgfxdr0          qemu-block-extra
+  libglusterfs0      qemu-system-common
+  libibverbs1        qemu-system-data
+  libiscsi7          qemu-system-gui
+  libndctl6          qemu-system-modules-opengl
+  libpmem1           qemu-system-modules-spice
+  librados2          qemu-system-x86
+  librbd1            qemu-utils
+  librdmacm1t64      seabios
+  libslirp0          uidmap
+  libspice-server1   virtiofsd
+  libsubid5
+Use 'sudo apt autoremove' to remove them.
+
+Summary:
+  Upgrading: 0, Installing: 0, Removing: 0, Not Upgrading: 9
+zsh: no such file or directory: .venv/bin/pip
+crw-rw----+ 1 root root 10, 223 Nov  4 06:30 /dev/uinput
+OK: /dev/uinput è scrivibile dal tuo utente.
+➜  
+deskdeck
+git:(
+master
+) 
+✗
+.venv/bin/python
+ -m deskdeck.selftest
+zsh: no such file or directory: .venv/bin/python
+➜  
+deskdeck
+git:(
+master
+) 
+✗
+
+Il permesso su /dev/uinput è a posto. Quello che è andato storto è un'altra cosa: in questa cartella non c'è .venv, quindi pip e python non si trovano. Quindi evdev non è ancora installato. Non so ancora dove sia l'ambiente Python con cui hai avviato DeskDeck finora.
+
+Incolla l'output di questi comandi:
+
+bash
+pwd
+ls -a
+cat run.sh
+
+Così capisco dove sta l'ambiente. Le possibilità più probabili sono due:
+
+Il progetto funzionante è in un'altra cartella. Magari quella dove hai estratto il primo zip, mentre questa è una copia. In quel caso basta entrare in quella cartella e rieseguire lì i comandi di installazione.
+L'ambiente ha un altro nome (per esempio venv). In quel caso uso quel nome nei comandi.
+
+Se invece risulta che questa cartella non ha proprio un ambiente, lo ricreiamo con ./setup.sh, che nell'aggiornamento ora installa anche evdev. Prima però vorrei vedere l'output, per non creare un secondo ambiente inutile.
+
+➜  
+deskdeck
+git:(
+master
+) 
+✗
+pwd
+ls
+ -a
+cat
+ run.sh
+/home/simo/Documenti/deskdeck-fase2/deskdeck
+ 
+deskdeck
+   requirements.txt
+ 
+setup-uinput.sh
+ 
+setup.sh
+[bat error]
+: 'run.sh': No such file or directory (os error 2)
+➜  
+deskdeck
+git:(
+master
+) 
+✗
+ls
+ 
+deskdeck
+   requirements.txt
+ 
+setup-uinput.sh
+ 
+setup.sh
+➜  
+deskdeck
+git:(
+master
+) 
+✗
+
+Checking where the extracted project actually lives.
+
+Hai estratto lo zip in una cartella separata (~/Documenti/deskdeck-fase2/deskdeck), che contiene solo i file nuovi. Il progetto funzionante, quello con run.sh e .venv, sta altrove. Perché l'aggiornamento funzioni, i file nuovi vanno copiati nella cartella del progetto.
+
+1. Trova il progetto originale
+bash
+find ~ -maxdepth 4 -name run.sh -path '*deskdeck*' 2>/dev/null
+
+Dovrebbe uscire un percorso tipo /home/simo/.../deskdeck/run.sh. La cartella che lo contiene è quella del progetto. Nei prossimi comandi la chiamo PROGETTO.
+
+2. Copia l'aggiornamento sopra il progetto
+
+Sostituisci il percorso nella prima riga con quello che hai trovato (senza /run.sh):
+
+bash
+PROGETTO=/home/simo/PERCORSO/deskdeck
+cp -r ~/Documenti/deskdeck-fase2/deskdeck/. "$PROGETTO"/
+cd "$PROGETTO"
+ls
+
+Con ls devi vedere insieme run.sh, .venv (con ls -a), setup-uinput.sh e la cartella deskdeck. La copia non cancella nulla: sovrascrive solo i file dell'aggiornamento, quindi le correzioni delle fasi precedenti (apps.py, __init__.py, __main__.py) restano.
+
+3. Installa evdev e prova
+bash
+.venv/bin/pip install evdev
+.venv/bin/python -m deskdeck.selftest
+
+Clicca in una casella di testo prima che scadano i 4 secondi. Dimmi se il cursore disegna il quadrato e cosa viene scritto.
+
+Se il find non trova nulla, o la cartella trovata non ha .venv, incolla l'output e capiamo dove sta il progetto. Un'alternativa è usare questa cartella nuova come progetto principale con ./setup.sh, ma poi dovrei ricopiare anche i file delle fasi precedenti, e preferirei evitarlo.
+
+ha funzionato. Ha fatto sia il quadrato che inserito il testo. Adesso?
+
+Bene: la parte difficile, cioè la creazione di mouse e tastiera virtuali sul PC, funziona. Manca ancora il test dal telefono, perché il selftest non passa dall'interfaccia web.
+
+Prova dal telefono
+Avvia ./run.sh nella cartella del progetto. Controlla che compaia [input] mouse e tastiera virtuali attivi (layout tastiera: ...).
+Ricarica la pagina sul telefono. Se il pallino accanto al nome del PC è verde, il collegamento è attivo.
+Apri Touchpad e prova:
+un dito per muovere il puntatore;
+un tocco per cliccare;
+due dita che scorrono per muovere la rotella;
+un tocco con due dita per il clic destro;
+un tocco seguito da un secondo tocco tenuto premuto per trascinare una finestra.
+Apri Tastiera, tocca il campo in alto e scrivi qualcosa con la tastiera del Pixel. Prova anche a cancellare con ⌫, i suggerimenti di Gboard, Ctrl più una lettera (tocca Ctrl, poi scrivi a), le frecce e il volume.
+Cosa mi serve sapere
+Se il testo del selftest era scritto esattamente come atteso (ciao, è così! @ # [] {} € perché). Se qualche simbolo era diverso, dimmi quale.
+Cosa non funziona o risponde male sul telefono: puntatore troppo lento o veloce, scorrimento al contrario, caratteri doppi o mancanti, tasto cancella che non va.
+Se compare un avviso rosso in alto, il testo esatto.
+
+Con queste risposte sistemo i difetti prima di passare alla Fase 3, gli appunti del PC visibili dal telefono, così non costruiamo sopra qualcosa di instabile.
+
+funziona tutto egregiamente!! Proediamo con la fase 3.
+
+Continua
+
+Gli appunti del PC sono pronti in deskdeck-fase3.zip. Ho provato la logica con comandi simulati, ma non con il Klipper vero e non dal telefono, quindi il primo test reale è il tuo.
+
+Installazione
+
+Come per la fase 2, copia i file nel progetto. Dalla cartella dove hai scaricato lo zip:
+
+bash
+unzip -o deskdeck-fase3.zip -d /tmp/f3
+PROGETTO=/home/simo/PERCORSO/deskdeck   # la cartella con run.sh e .venv
+cp -r /tmp/f3/deskdeck/. "$PROGETTO"/
+cd "$PROGETTO"
+.venv/bin/python -m deskdeck.clipcheck
+
+Non servono nuovi pacchetti. Il comando clipcheck dice quale metodo di lettura funziona sul tuo PC:
+
+Klipper: se compare interfaccia: org.kde.klipper.klipper e qualche elemento della cronologia, è il metodo che userò.
+wl-paste --watch: è l'alternativa. Sul tuo Plasma 6.3 dovrebbe funzionare. Nei report KDE che ho trovato, Plasma 6.5 non supporta più il protocollo che wl-paste --watch usa nella versione di wl-clipboard di Debian, quindi dopo un aggiornamento potrebbe smettere. Per questo preferisco Klipper.
+
+Se Klipper non risulta disponibile e wl-paste neppure, incollami l'output di clipcheck.
+
+Come funziona
+
+Avvia ./run.sh: dopo il messaggio sui mouse virtuali deve comparire [appunti] fonte: Klipper (D-Bus). Ricarica la pagina sul telefono e apri Appunti:
+
+Cronologia: vedi gli ultimi elementi copiati sul PC (fino a 25), aggiornati in tempo reale mentre copi. Con Klipper è la stessa cronologia che vedi in Plasma.
+Un tocco su un elemento: il testo va negli appunti del PC e il server preme Ctrl+V nella finestra attiva. Il testo completo resta sul PC e il telefono mostra solo l'anteprima.
+Tre modalità in alto:
+Incolla usa Ctrl+V.
+Terminale usa Ctrl+Maiusc+V, per Ghostty e gli altri terminali.
+Solo copia mette il testo negli appunti senza incollare.
+La scelta resta salvata sul telefono.
+Svuota: cancella la cronologia sul PC, dopo conferma.
+Da sapere
+Riservatezza: gli appunti possono contenere password. Chi è abbinato al server vede la cronologia, e in Wi-Fi il traffico è HTTP semplice. Per questo la cronologia viene letta solo mentre la vista Appunti è aperta sul telefono. Con Klipper le copie marcate come password dal gestore di password restano fuori.
+Incollare un elemento lo sposta in cima alla cronologia, quindi l'elenco si riordina.
+Quando la tastiera del telefono scrive un carattere che il layout non produce (una «È» maiuscola, per esempio), ora usa lo stesso meccanismo degli appunti. Anche quei caratteri compariranno quindi nella cronologia.
+
+Prova a copiare del testo sul PC e controlla se compare sul telefono. Poi tocca un elemento con il cursore in un editor. Dimmi cosa dice clipcheck e se l'incolla funziona. Se va tutto bene, passiamo alla Fase 4: la firma da telefono su un PDF.
+
+Deskdeck fase3
+ZIP
+
+➜  
+deskdeck
+git:(
+master
+) 
+✗
+.venv/bin/python
+ -m deskdeck.clipcheck
+zsh: no such file or directory: .venv/bin/python
+➜  
+deskdeck
+git:(
+master
+) 
+✗
+ls
+ 
+deskdeck
+   requirements.txt
+ 
+run.sh
+ 
+setup-uinput.sh
+ 
+setup.sh
+
+ho portato regolarmente tutti i file dalla cartella della fase 3 in quella della fase 1 e non va venv.
+
+Nel tuo ls non compare .venv perché è una cartella nascosta, quindi non dimostra niente. Quello che so è che .venv/bin/python non esiste in questa cartella. Non so ancora perché: l'ambiente potrebbe stare in un'altra cartella, o avere un altro nome, o essere rotto.
+
+Esegui questi comandi dalla cartella dove sei ora e incollami l'output:
+
+bash
+pwd
+ls -la
+ls -la .venv/bin 2>&1 | head -5
+cat run.sh
+find ~ -maxdepth 4 -name pyvenv.cfg 2>/dev/null
+
+L'ultimo comando cerca tutti gli ambienti Python che hai nella home, quindi dovrebbe mostrare dov'è quello che usavi finora.
+
+Se vuoi evitare il giro
+
+Se .venv non c'è, la strada più semplice è ricrearlo qui:
+
+bash
+./setup.sh
+.venv/bin/python -m deskdeck.clipcheck
+
+setup.sh ora installa anche evdev, quindi dopo non servono altri comandi. Chiederà la password di sudo e ci vuole circa un minuto. Poi ./run.sh userà quell'ambiente.
+
+Preferirei però vedere prima l'output: se il vecchio ambiente esiste altrove, non serve crearne un secondo.
+
+ok ho fatto setup.sh e ora il controllo con venv va. Ha dato nessun errore. A posto. Passiamo alla fase 4.
+
+Sto collaudando il modulo PDF con una libreria simulata (PyMuPDF qui non è installabile), poi preparo lo zip della fase 4.
+
+La fase 4, la firma su PDF, è pronta in deskdeck-fase4.zip. Non ho potuto provare PyMuPDF, la libreria che apre e modifica i PDF: qui non è installabile. Ho collaudato con una versione simulata l'elenco dei PDF, il salvataggio della firma e il calcolo delle posizioni. La resa reale di anteprima e firma sul PDF la vediamo sul tuo PC.
+
+Installazione
+
+Come per le fasi precedenti, copia i file nel progetto. Dalla cartella dove hai scaricato lo zip:
+
+bash
+unzip -o deskdeck-fase4.zip -d /tmp/f4
+cd /home/simo/PERCORSO/deskdeck      # la cartella con run.sh e .venv
+cp -r /tmp/f4/deskdeck/. .
+.venv/bin/pip install pymupdf
+./run.sh
+
+Hai già fatto una volta ./setup.sh, quindi evdev c'è. Qui serve solo pymupdf, che si installa con un wheel già pronto, senza compilare nulla.
+
+Come funziona
+
+Ricarica la pagina sul telefono e apri Firma:
+
+Disegna firma: firma con il dito nell'area chiara e tocca Salva firma. Il PNG è trasparente, ritagliato attorno al tratto e salvato sul PC in ~/.config/deskdeck/signature.png. La firma resta lì: non devi rifarla ogni volta. Cancella azzera l'area, Elimina toglie la firma salvata.
+Firma un PDF: l'elenco mostra i PDF recenti trovati in Documenti, Download e Scrivania del PC. Per usare altre cartelle avvia con DECKDECK_PDF_DIRS=/percorso1:/percorso2 ./run.sh.
+Posizionamento: tocca un PDF e ti compare la pagina. Tocca Firma qui per mettere la firma, trascinala nel punto giusto e usa il pallino blu in basso a destra per ingrandirla o ridurla. Con le frecce cambi pagina, e puoi firmare più pagine. Quando hai finito tocca Applica.
+Risultato: il PC salva una copia nomefile-firmato.pdf accanto all'originale, che non viene toccato. Poi puoi aprirla sul PC o scaricarla sul telefono.
+Da sapere
+La firma è un'immagine incollata sulla pagina, non una firma digitale con valore legale. Se il PDF ha già una firma digitale, la copia salvata non la mantiene valida.
+Sulle pagine ruotate (per esempio i documenti scansionati) uso una funzione di PyMuPDF che azzera la rotazione senza cambiare l'aspetto. Non l'ho potuta provare: se trovi una firma storta o fuori posto su una pagina ruotata, dimmelo.
+I PDF protetti da password non si aprono: viene mostrato un errore.
+Il traffico sul Wi-Fi è HTTP semplice, e le pagine del PDF passano di lì per l'anteprima. Su una rete di casa va bene.
+
+Dimmi com'è andata: se il disegno è fluido, se l'elenco mostra i tuoi PDF e se la firma finisce nel punto che hai scelto. Resta la Fase 5, il collegamento via USB e l'avvio automatico come servizio.
+
+Deskdeck fase4
+ZIP
+
+ok la firma funziona egregiamente. L'unica cosa da segnalare è che se clicco "Apri sul PC" un file firmato non si apre realmente.
+
+Non so ancora perché non si apre. Il problema che vedo nel codice è che il server lanciava xdg-open e buttava via il suo output, quindi qualsiasi errore restava nascosto. Intanto sul telefono compariva «Aperto sul PC» anche quando non era vero, come era già successo con l'avvio delle app.
+
+La correzione ha due parti. Prima provo gio open, che usa lo stesso meccanismo di gio launch con cui le app partono già bene, e solo dopo xdg-open. Inoltre ora il server registra cosa succede e, se fallisce, mostra il motivo sul telefono.
+
+1. Applica la correzione
+
+Dalla cartella del progetto (quella con run.sh):
+
+bash
+python3 - <<'PY'
+from pathlib import Path
+
+# pdfs.py: nuova funzione di apertura (è l'ultima del file)
+p = Path("deskdeck/pdfs.py")
+s = p.read_text()
+s = s[:s.index("def open_on_pc(path):")] + '''def open_on_pc(path):
+    """Apre il file con l'applicazione predefinita del PC. Solleva RuntimeError se fallisce."""
+    log = Path.home() / ".cache" / "deskdeck" / "apps.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    errors = []
+    for cmd in (["gio", "open", str(path)], ["xdg-open", str(path)]):
+        if not shutil.which(cmd[0]):
+            continue
+        with open(log, "ab+") as f:
+            f.write(f"\\n=== {' '.join(cmd)} ===\\n".encode())
+            f.flush()
+            start = f.tell()
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=f, start_new_session=True)
+            try:
+                rc = p.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                threading.Thread(target=p.wait, daemon=True).start()
+                return
+            f.seek(start)
+            out = f.read().decode(errors="replace").strip()
+        print(f"[apri] {' '.join(cmd)} -> codice={rc} {out!r}", flush=True)
+        if rc == 0:
+            return
+        errors.append(out or f"{cmd[0]}: codice {rc}")
+    raise RuntimeError("; ".join(errors) or "né gio né xdg-open sono disponibili")
+'''
+s = s.replace("import re\nimport struct\n", "import re\nimport shutil\nimport struct\n", 1)
+p.write_text(s)
+
+# server.py: mostra anche questo tipo di errore sul telefono
+p = Path("deskdeck/server.py")
+s = p.read_text()
+s = s.replace("    except OSError as exc:\n        raise HTTPException(500, f\"Impossibile aprire il file sul PC: {exc}\")",
+              "    except (OSError, RuntimeError) as exc:\n        raise HTTPException(500, f\"Impossibile aprire il file sul PC: {exc}\")", 1)
+p.write_text(s)
+PY
+python3 -m py_compile deskdeck/pdfs.py deskdeck/server.py && echo "sintassi ok"
+
+Riavvia ./run.sh, firma un PDF e tocca Apri sul PC.
+
+2. Se ancora non si apre
+
+Guarda cosa compare nel terminale: una riga che comincia con [apri] e il comando usato. Oppure il messaggio rosso sul telefono. Incollami quella riga.
+
+Fai anche questo test a mano, con un PDF qualsiasi, e dimmi cosa succede:
+
+bash
+xdg-mime query default application/pdf
+gio open ~/Documenti/UN_PDF.pdf; echo "codice: $?"
+
+Il primo comando mostra quale programma KDE ha associato ai PDF. Se risponde vuoto, il PC non ha un'app predefinita per i PDF e va impostata (Okular, per esempio) dalle impostazioni KDE o con xdg-mime default org.kde.okular.desktop application/pdf. In quel caso non è un difetto di DeskDeck.
+
+Il collaudo del player è passato (testi, avanzamento in tempo reale, comandi e stati vuoti). Controllo ora l'aspetto nelle schermate, in verticale e in orizzontale.
+
+Il player musicale è pronto in deskdeck-musica.zip. L'interfaccia l'ho provata nel browser con stati simulati e il backend con comandi D-Bus simulati. Con un lettore vero non l'ho potuto provare.
+
+Installazione
+bash
+unzip -o deskdeck-musica.zip -d /tmp/fm
+cd /home/simo/PERCORSO/deskdeck        # la cartella con run.sh
+cp -r /tmp/fm/deskdeck/. .
+systemctl --user restart deskdeck      # oppure riavvia ./run.sh
+.venv/bin/python -m deskdeck.mediacheck
+
+Non servono pacchetti nuovi. Prima di provare dal telefono, avvia della musica sul PC e lancia mediacheck: elenca i lettori trovati, brano, copertina e volume. Se il comando non vede il tuo lettore o i dati sembrano sbagliati, incollami l'output. Ho assunto un formato di risposta di busctl (lo strumento D-Bus già usato per gli appunti) che qui non ho potuto verificare su un sistema reale.
+
+Come funziona
+
+Sul telefono compare la nuova sezione Musica, tra Touchpad e Appunti. Funziona con i lettori che parlano lo standard MPRIS, cioè quasi tutti su Linux: Spotify, Firefox e Chrome (anche per YouTube), VLC, Elisa, Rhythmbox e altri.
+
+Player: copertina grande, titolo, artista e album. Lo sfondo è la copertina sfocata e il colore dei controlli si adatta ai suoi colori. In orizzontale la disposizione cambia da sola.
+Tempo reale: un cambio di brano o di stato arriva entro circa un secondo, e la barra di avanzamento scorre fluida. Se cerchi un punto del brano dal PC, il telefono si risincronizza.
+Controlli: play e pausa, brano precedente e successivo, barra per spostarsi nel brano, casuale e ripetizione (nessuna, playlist, brano). Compaiono solo se il lettore li supporta.
+Volume: il cursore regola il volume del PC (con wpctl di PipeWire, o pactl), con pulsante per il muto. Se non è disponibile, usa il volume del lettore.
+Più lettori: se ne hai due aperti (per esempio Spotify e Firefox) compaiono dei pulsanti in alto per scegliere quale controllare. Di solito sceglie da solo quello che sta suonando.
+Da sapere
+Il PC controlla il lettore solo mentre la sezione Musica è aperta sul telefono, come per gli appunti.
+Le copertine le scarica il PC e le passa al telefono. Accetta solo immagini vere e rifiuta gli indirizzi della rete locale.
+Alcuni lettori e browser non permettono di cercare un punto del brano o di cambiare il loro volume: in quel caso il comando non ha effetto. Il volume del PC funziona sempre.
+Le dirette e i video senza durata non mostrano la barra di avanzamento.
+
+Dimmi cosa mostra mediacheck e se il player si comporta come ti aspetti con il lettore che usi di solito.
+
+Deskdeck musica
+ZIP

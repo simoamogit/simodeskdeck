@@ -1,3 +1,15 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  collapseHome,
+  expandHome,
+  isRealHost,
+  runCmdSync,
+  spawnDetachedWithLog,
+  whichCmd,
+} from './linuxEnv.js';
+
 export type TileKind = 'app' | 'toggle' | 'folder';
 
 export interface AppEntry {
@@ -8,9 +20,27 @@ export interface AppEntry {
   accent: string;
   glyph: string;
   targetPath?: string;
+  desktopPath?: string;
+  execCmd?: string;
+  workDir?: string;
+  iconName?: string;
+  iconPath?: string | null;
+  wmClass?: string;
+  terminal?: boolean;
 }
 
-const ALL_APPS: AppEntry[] = [
+const SPECIAL_TILES: AppEntry[] = [
+  { id: 'toggle:mic-mute', name: 'Microfono muto', kind: 'toggle', color: '#3b3355', accent: '#f472b6', glyph: 'mic' },
+  { id: 'toggle:dnd', name: 'Non disturbare', kind: 'toggle', color: '#3730a3', accent: '#c7d2fe', glyph: 'moon' },
+  { id: 'toggle:vpn', name: 'VPN', kind: 'toggle', color: '#065f46', accent: '#6ee7b7', glyph: 'shield' },
+  { id: 'toggle:nightlight', name: 'Luce notturna', kind: 'toggle', color: '#7c2d12', accent: '#fed7aa', glyph: 'sun' },
+  { id: 'folder:~/Documenti', name: 'Cartella Documenti', kind: 'folder', color: '#1e3a8a', accent: '#93c5fd', glyph: 'folder', targetPath: '~/Documenti' },
+  { id: 'folder:~/Scaricati', name: 'Cartella Scaricati', kind: 'folder', color: '#0369a1', accent: '#bae6fd', glyph: 'folder', targetPath: '~/Scaricati' },
+  { id: 'folder:~/Immagini', name: 'Cartella Immagini', kind: 'folder', color: '#6d28d9', accent: '#ddd6fe', glyph: 'folder', targetPath: '~/Immagini' },
+  { id: 'folder:~/Progetti', name: 'Cartella Progetti', kind: 'folder', color: '#0f766e', accent: '#99f6e4', glyph: 'folder', targetPath: '~/Progetti' },
+];
+
+const DEMO_APPS: AppEntry[] = [
   { id: 'firefox', name: 'Firefox', kind: 'app', color: '#ff7139', accent: '#ffbd4f', glyph: 'browser' },
   { id: 'terminal', name: 'Terminale', kind: 'app', color: '#2b323b', accent: '#6fcf97', glyph: 'terminal' },
   { id: 'spotify', name: 'Spotify', kind: 'app', color: '#1db954', accent: '#12181c', glyph: 'music' },
@@ -27,16 +57,7 @@ const ALL_APPS: AppEntry[] = [
   { id: 'obs', name: 'OBS Studio', kind: 'app', color: '#302e38', accent: '#f43f5e', glyph: 'rec' },
   { id: 'okular', name: 'Okular PDF', kind: 'app', color: '#1d4ed8', accent: '#bfdbfe', glyph: 'pdf' },
   { id: 'calculator', name: 'Calcolatrice', kind: 'app', color: '#0f766e', accent: '#99f6e4', glyph: 'calc' },
-  // Tasti a due stati (5)
-  { id: 'toggle:mic-mute', name: 'Microfono muto', kind: 'toggle', color: '#3b3355', accent: '#f472b6', glyph: 'mic' },
-  { id: 'toggle:dnd', name: 'Non disturbare', kind: 'toggle', color: '#3730a3', accent: '#c7d2fe', glyph: 'moon' },
-  { id: 'toggle:vpn', name: 'VPN', kind: 'toggle', color: '#065f46', accent: '#6ee7b7', glyph: 'shield' },
-  { id: 'toggle:nightlight', name: 'Luce notturna', kind: 'toggle', color: '#7c2d12', accent: '#fed7aa', glyph: 'sun' },
-  // Cartelle sul PC (58)
-  { id: 'folder:~/Documenti', name: 'Cartella Documenti', kind: 'folder', color: '#1e3a8a', accent: '#93c5fd', glyph: 'folder', targetPath: '~/Documenti' },
-  { id: 'folder:~/Scaricati', name: 'Cartella Scaricati', kind: 'folder', color: '#0369a1', accent: '#bae6fd', glyph: 'folder', targetPath: '~/Scaricati' },
-  { id: 'folder:~/Immagini', name: 'Cartella Immagini', kind: 'folder', color: '#6d28d9', accent: '#ddd6fe', glyph: 'folder', targetPath: '~/Immagini' },
-  { id: 'folder:~/Progetti', name: 'Cartella Progetti', kind: 'folder', color: '#0f766e', accent: '#99f6e4', glyph: 'folder', targetPath: '~/Progetti' },
+  ...SPECIAL_TILES,
 ];
 
 export const DEFAULT_PINNED = [
@@ -98,19 +119,272 @@ function glyphSvg(glyph: string, accent: string): string {
   }
 }
 
+function colorForString(s: string): [string, string] {
+  const palette: Array<[string, string]> = [
+    ['#3b82f6', '#dbeafe'],
+    ['#10b981', '#d1fae5'],
+    ['#f97316', '#ffedd5'],
+    ['#8b5cf6', '#ede9fe'],
+    ['#ec4899', '#fce7f3'],
+    ['#06b6d4', '#cffafe'],
+    ['#64748b', '#f1f5f9'],
+  ];
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return palette[h % palette.length];
+}
+
+export function parseDesktopFile(content: string, lang = 'it'): Record<string, string> | null {
+  let inMain = false;
+  const raw: Record<string, string> = {};
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (trimmed.startsWith('[')) {
+      inMain = trimmed === '[Desktop Entry]';
+      continue;
+    }
+    if (!inMain) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq === -1) continue;
+    const key = trimmed.slice(0, eq).trim();
+    const val = trimmed.slice(eq + 1).trim();
+    raw[key] = val;
+  }
+  if (raw.Type && raw.Type !== 'Application') return null;
+  if (raw.NoDisplay === 'true' || raw.Hidden === 'true') return null;
+  if (!raw.Exec || !raw.Name) return null;
+
+  const localizedName =
+    raw[`Name[${lang}]`] ||
+    raw[`Name[${lang.split('_')[0]}]`] ||
+    raw.Name;
+  raw._localizedName = localizedName;
+  return raw;
+}
+
+export function parseExecTokens(execLine: string): string[] {
+  const tokens: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let i = 0; i < execLine.length; i++) {
+    const ch = execLine[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) tokens.push(cur);
+  return tokens.filter((t) => !/^%[fFuUdDnNickvm]$/.test(t) && t !== '@@' && t !== '@@u');
+}
+
+function readKdeIconTheme(): string {
+  try {
+    const kdeglobals = path.join(os.homedir(), '.config', 'kdeglobals');
+    if (fs.existsSync(kdeglobals)) {
+      const txt = fs.readFileSync(kdeglobals, 'utf8');
+      let inIcons = false;
+      for (const line of txt.split(/\r?\n/)) {
+        const t = line.trim();
+        if (t.startsWith('[')) {
+          inIcons = t === '[Icons]';
+          continue;
+        }
+        if (inIcons && t.startsWith('Theme=')) {
+          return t.slice('Theme='.length).trim();
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return 'breeze';
+}
+
+function buildIconSearchDirs(theme: string): string[] {
+  const home = os.homedir();
+  const themes = Array.from(new Set([theme, 'breeze', 'breeze-dark', 'Adwaita', 'hicolor'].filter(Boolean)));
+  const bases = [
+    path.join(home, '.local/share/icons'),
+    path.join(home, '.icons'),
+    path.join(home, '.local/share/flatpak/exports/share/icons'),
+    '/var/lib/flatpak/exports/share/icons',
+    '/usr/share/icons',
+    '/usr/local/share/icons',
+  ];
+  const dirs: string[] = [];
+  const subdirs = [
+    'scalable/apps',
+    'scalable/categories',
+    'scalable/places',
+    '128x128/apps',
+    '96x96/apps',
+    '64x64/apps',
+    '48x48/apps',
+    'apps/scalable',
+    'apps/64',
+    'apps/48',
+    'apps/32',
+  ];
+  for (const th of themes) {
+    for (const base of bases) {
+      const thDir = path.join(base, th);
+      if (!fs.existsSync(thDir)) continue;
+      for (const sub of subdirs) {
+        const d = path.join(thDir, sub);
+        if (fs.existsSync(d)) dirs.push(d);
+      }
+    }
+  }
+  if (fs.existsSync('/usr/share/pixmaps')) dirs.push('/usr/share/pixmaps');
+  return dirs;
+}
+
+function resolveIconFile(iconName: string | undefined, searchDirs: string[]): string | null {
+  if (!iconName) return null;
+  if (iconName.startsWith('/')) {
+    return fs.existsSync(iconName) ? iconName : null;
+  }
+  const exts = ['.svg', '.png', '.webp'];
+  for (const dir of searchDirs) {
+    for (const ext of exts) {
+      const p = path.join(dir, iconName + ext);
+      if (fs.existsSync(p)) return p;
+    }
+    const exact = path.join(dir, iconName);
+    if (fs.existsSync(exact) && fs.statSync(exact).isFile()) return exact;
+  }
+  return null;
+}
+
 export class AppCatalog {
   private apps = new Map<string, AppEntry>();
+  private readonly realMode: boolean;
+  private iconDirs: string[] = [];
 
-  constructor() {
+  constructor(realMode = isRealHost()) {
+    this.realMode = realMode;
     this.scan();
   }
 
   scan(): number {
     this.apps.clear();
-    for (const a of ALL_APPS) {
-      this.apps.set(a.id, a);
+    if (!this.realMode) {
+      for (const a of DEMO_APPS) this.apps.set(a.id, a);
+      return this.apps.size;
     }
+
+    const lang = (process.env.DESKDECK_LANG || process.env.LANG || 'it').split('.')[0];
+    const theme = readKdeIconTheme();
+    this.iconDirs = buildIconSearchDirs(theme);
+
+    const home = os.homedir();
+    const dirs = [
+      path.join(home, '.local/share/applications'),
+      path.join(home, '.local/share/flatpak/exports/share/applications'),
+      '/var/lib/flatpak/exports/share/applications',
+      '/var/lib/snapd/desktop/applications',
+      '/usr/local/share/applications',
+      '/usr/share/applications',
+    ];
+
+    for (const dir of dirs) {
+      if (!fs.existsSync(dir)) continue;
+      let files: string[];
+      try {
+        files = fs.readdirSync(dir);
+      } catch {
+        continue;
+      }
+      for (const file of files) {
+        if (!file.endsWith('.desktop')) continue;
+        const id = file.slice(0, -'.desktop'.length);
+        if (this.apps.has(id)) continue;
+        const full = path.join(dir, file);
+        try {
+          const content = fs.readFileSync(full, 'utf8');
+          const parsed = parseDesktopFile(content, lang);
+          if (!parsed) continue;
+          const [color, accent] = colorForString(id);
+          const iconPath = resolveIconFile(parsed.Icon, this.iconDirs);
+          this.apps.set(id, {
+            id,
+            name: parsed._localizedName,
+            kind: 'app',
+            color,
+            accent,
+            glyph: 'default',
+            desktopPath: full,
+            execCmd: parsed.Exec,
+            workDir: parsed.Path || undefined,
+            iconName: parsed.Icon,
+            iconPath,
+            wmClass: parsed.StartupWMClass,
+            terminal: parsed.Terminal === 'true',
+          });
+        } catch {
+          // ignore unreadable desktop file
+        }
+      }
+    }
+
+    for (const sp of SPECIAL_TILES) {
+      this.apps.set(sp.id, sp);
+    }
+
     return this.apps.size;
+  }
+
+  defaultPinned(): string[] {
+    if (!this.realMode) return [...DEFAULT_PINNED];
+    const preferred = [
+      'org.kde.dolphin',
+      'org.kde.konsole',
+      'com.mitchellh.ghostty',
+      'firefox',
+      'firefox-esr',
+      'app.zen_browser.zen',
+      'code',
+      'spotify',
+      'vlc',
+      'org.kde.okular',
+    ];
+    const picked: string[] = [];
+    for (const id of preferred) {
+      if (this.apps.has(id)) picked.push(id);
+      if (picked.length >= 5) break;
+    }
+    if (!picked.length) {
+      for (const a of this.apps.values()) {
+        if (a.kind === 'app') picked.push(a.id);
+        if (picked.length >= 5) break;
+      }
+    }
+    picked.push('toggle:mic-mute', 'toggle:dnd', 'toggle:vpn', 'folder:~/Documenti');
+    return picked;
   }
 
   registerFolderTile(dirPath: string): AppEntry {
@@ -142,12 +416,111 @@ export class AppCatalog {
       .map((a) => ({ id: a.id, name: a.name, kind: a.kind, targetPath: a.targetPath }));
   }
 
-  iconSvg(id: string): string | null {
+  async launchApp(entry: AppEntry): Promise<void> {
+    if (!this.realMode) return;
+
+    if (entry.kind === 'folder') {
+      const target = expandHome(entry.targetPath || '~');
+      const gio = whichCmd('gio');
+      if (gio) {
+        await spawnDetachedWithLog(gio, ['open', target]);
+        return;
+      }
+      const xdg = whichCmd('xdg-open');
+      if (xdg) {
+        await spawnDetachedWithLog(xdg, [target]);
+        return;
+      }
+      throw new Error('gio e xdg-open non disponibili');
+    }
+
+    const mode = process.env.DESKDECK_LAUNCH || 'auto';
+    const gio = whichCmd('gio');
+    if (gio && mode !== 'exec' && entry.desktopPath) {
+      try {
+        await spawnDetachedWithLog(gio, ['launch', entry.desktopPath]);
+        return;
+      } catch (err) {
+        if (mode === 'gio') throw err;
+      }
+    }
+
+    if (entry.execCmd) {
+      const tokens = parseExecTokens(entry.execCmd);
+      if (tokens.length > 0) {
+        const [bin, ...args] = tokens;
+        await spawnDetachedWithLog(bin, args, entry.workDir);
+        return;
+      }
+    }
+
+    throw new Error(`Impossibile avviare ${entry.name}`);
+  }
+
+  detectRunningAppIds(): string[] {
+    if (!this.realMode) return [];
+    const { stdout } = runCmdSync('ps', ['-eo', 'comm,args'], 1500);
+    if (!stdout) return [];
+    const lines = stdout.toLowerCase().split(/\r?\n/);
+    const running: string[] = [];
+    for (const app of this.apps.values()) {
+      if (app.kind !== 'app') continue;
+      const tokens = app.execCmd ? parseExecTokens(app.execCmd) : [];
+      const exeBase = tokens[0] ? path.basename(tokens[0]).toLowerCase() : '';
+      const shortId = app.id.split('.').pop()?.toLowerCase() || app.id.toLowerCase();
+      const needle = exeBase && exeBase !== 'flatpak' && exeBase !== 'env' ? exeBase : shortId;
+      if (needle.length < 3) continue;
+      if (lines.some((ln) => ln.includes(needle))) {
+        running.push(app.id);
+      }
+    }
+    return running;
+  }
+
+  closeAppOnHost(app: AppEntry, force: boolean): boolean {
+    if (!this.realMode) return false;
+    const tokens = app.execCmd ? parseExecTokens(app.execCmd) : [];
+    const exeBase = tokens[0] ? path.basename(tokens[0]) : '';
+    const shortId = app.id.split('.').pop() || app.id;
+    const target = exeBase && exeBase !== 'flatpak' && exeBase !== 'env' ? exeBase : shortId;
+    if (!target || target.length < 2) return false;
+    const sig = force ? '-KILL' : '-TERM';
+    const res = runCmdSync('pkill', [sig, '-x', target], 1500);
+    if (res.code === 0) return true;
+    const resF = runCmdSync('pkill', [sig, '-f', target], 1500);
+    return resF.code === 0;
+  }
+
+  iconAsset(id: string): { contentType: string; data: Buffer | string } | null {
     const app = this.apps.get(id);
     if (!app) return null;
-    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
+
+    if (app.iconPath && fs.existsSync(app.iconPath)) {
+      try {
+        const buf = fs.readFileSync(app.iconPath);
+        const ext = path.extname(app.iconPath).toLowerCase();
+        if (ext === '.svg') return { contentType: 'image/svg+xml', data: buf };
+        if (ext === '.png') return { contentType: 'image/png', data: buf };
+        if (ext === '.webp') return { contentType: 'image/webp', data: buf };
+      } catch {
+        // fallback to generated SVG
+      }
+    }
+
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
   <rect x="4" y="4" width="88" height="88" rx="22" fill="${app.color}"/>
-  ${glyphSvg(app.glyph, app.accent)}
+  ${app.glyph === 'default'
+    ? `<text x="48" y="61" text-anchor="middle" font-family="system-ui,sans-serif" font-size="38" font-weight="700" fill="${app.accent}">${app.name.trim().charAt(0).toUpperCase()}</text>`
+    : glyphSvg(app.glyph, app.accent)}
 </svg>`;
+    return { contentType: 'image/svg+xml', data: svg };
+  }
+
+  iconSvg(id: string): string | null {
+    const asset = this.iconAsset(id);
+    if (!asset) return null;
+    return typeof asset.data === 'string' ? asset.data : asset.data.toString('utf8');
   }
 }
+
+export { collapseHome };
