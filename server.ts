@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import cookieParser from 'cookie-parser';
@@ -9,17 +10,21 @@ import multer from 'multer';
 import QRCode from 'qrcode';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { AppCatalog } from './src/apps.js';
+import { RemoteAvBridge } from './src/avBridge.js';
 import { ClipboardService } from './src/clipboard.js';
 import { FileStore } from './src/files.js';
 import { InputDeviceController } from './src/inputdev.js';
-import { ConfigStore, getLanIp, isRealHost, runCmd, whichCmd } from './src/linuxEnv.js';
+import { matchWindowsForApp } from './src/kwin.js';
+import { ConfigStore, ensureHttpsCert, getLanIp, isRealHost, runCmd, whichCmd } from './src/linuxEnv.js';
 import { MediaService } from './src/media.js';
+import { PresentationOverlayController } from './src/overlay.js';
 import { PdfStore, renderRealPdfPageToPng, type PdfPlacementInput } from './src/pdfs.js';
 import { SignatureStore, decodeDataUrl } from './src/signatures.js';
 import { SystemState, type AudioSinkId, type DisplayMode, type PowerProfile } from './src/system.js';
 
 const REAL_HOST = isRealHost();
 const LIGHT_QR = process.argv.includes('--light');
+const CLI_HTTPS = process.argv.includes('--https') || process.env.DESKDECK_HTTPS === '1';
 const config = new ConfigStore();
 
 function parseCliPort(): number | null {
@@ -55,11 +60,13 @@ if (config.data.settings) {
   const s = config.data.settings;
   if (s.hostName) sys.settings.hostName = s.hostName;
   if (s.port) sys.settings.port = s.port;
-  if (s.pdfRoots) sys.settings.pdfRoots = s.pdfRoots;
+  if (typeof s.pdfRoots === 'string') sys.settings.pdfRoots = s.pdfRoots;
   if (s.pdfApp) sys.settings.pdfApp = s.pdfApp;
   if (s.keyboardLayout) sys.settings.keyboardLayout = s.keyboardLayout;
   if (typeof s.wizardDone === 'boolean') sys.settings.wizardDone = s.wizardDone;
+  if (typeof s.https === 'boolean') sys.settings.https = s.https;
 }
+if (CLI_HTTPS) sys.settings.https = true;
 
 const pdfStore = new PdfStore(
   () =>
@@ -73,6 +80,8 @@ const clip = new ClipboardService(REAL_HOST);
 const media = new MediaService(REAL_HOST);
 const fileStore = new FileStore(REAL_HOST);
 const inputDev = new InputDeviceController(sys.settings.keyboardLayout, REAL_HOST);
+const overlay = new PresentationOverlayController(REAL_HOST);
+const avBridge = new RemoteAvBridge(REAL_HOST);
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024 } });
 
@@ -225,6 +234,7 @@ app.get('/api/status', (req, res) => {
     host: ok ? sys.settings.hostName : null,
     wizardDone: sys.settings.wizardDone,
     trayPaused: sys.tray.paused,
+    httpsActive: sys.httpsActive,
   });
 });
 
@@ -303,26 +313,69 @@ app.get('/api/qr', requireAuth, async (req, res) => {
 
 // ---------- app e deck ----------
 
+function windowsForCatalogApp(a: NonNullable<ReturnType<AppCatalog['get']>>) {
+  if (a.kind !== 'app') return [];
+  const kwinMatches = matchWindowsForApp(a, sys.kwinWindows);
+  if (kwinMatches.length > 0) {
+    return kwinMatches.map((w) => ({
+      id: w.id,
+      title: w.title,
+      desktop: w.desktop,
+      minimized: w.minimized,
+      focused: w.focused,
+    }));
+  }
+  const lowName = a.name.toLowerCase();
+  const shortId = a.id.split('.').pop()?.toLowerCase() || a.id.toLowerCase();
+  return sys.windows
+    .filter(
+      (w) =>
+        w.appId.toLowerCase() === a.id.toLowerCase() ||
+        w.appId.toLowerCase() === shortId ||
+        (lowName.length >= 4 && w.title.toLowerCase().includes(lowName))
+    )
+    .map((w) => ({
+      id: w.id,
+      title: w.title,
+      desktop: w.desktop,
+      minimized: w.minimized,
+      focused: w.focused,
+    }));
+}
+
 function mergedRunningApps(): string[] {
-  if (!REAL_HOST) return sys.getRunningAppIds();
-  return Array.from(new Set([...sys.getRunningAppIds(), ...cachedRunningAppIds]));
+  const fromCatalog = REAL_HOST ? cachedRunningAppIds : [];
+  const fromWindows: string[] = [];
+  for (const a of catalog.listing()) {
+    if (a.kind !== 'app') continue;
+    const entry = catalog.get(a.id);
+    if (entry && windowsForCatalogApp(entry).length > 0) {
+      fromWindows.push(a.id);
+    }
+  }
+  return Array.from(new Set([...fromCatalog, ...fromWindows, ...sys.getRunningAppIds()]));
 }
 
 function enrichApp(a: NonNullable<ReturnType<AppCatalog['get']>>) {
-  const running = new Set(mergedRunningApps());
+  const wins = a.kind === 'app' ? windowsForCatalogApp(a) : [];
+  const runningSet = new Set(mergedRunningApps());
   const toggles = sys.getToggleStates();
   return {
     id: a.id,
     name: a.name,
     kind: a.kind,
     targetPath: a.targetPath,
-    running: a.kind === 'app' ? running.has(a.id) : false,
+    running: a.kind === 'app' ? runningSet.has(a.id) || wins.length > 0 : false,
+    windowCount: wins.length,
+    windows: wins,
     toggleOn: a.kind === 'toggle' ? Boolean(toggles[a.id]) : undefined,
   };
 }
 
-app.get('/api/apps', requireAuth, (_req, res) => {
-  if (REAL_HOST) cachedRunningAppIds = catalog.detectRunningAppIds();
+app.get('/api/apps', requireAuth, async (_req, res) => {
+  if (REAL_HOST) {
+    cachedRunningAppIds = await catalog.detectRunningAppIdsAsync();
+  }
   const out = [];
   for (const id of pinnedIds) {
     if (id.startsWith('folder:') && !catalog.get(id)) {
@@ -334,19 +387,26 @@ app.get('/api/apps', requireAuth, (_req, res) => {
   res.json(out);
 });
 
-app.get('/api/apps/all', requireAuth, (req, res) => {
+app.get('/api/apps/all', requireAuth, async (req, res) => {
   if (req.query.refresh === '1') {
     catalog.scan();
   }
-  if (REAL_HOST) cachedRunningAppIds = catalog.detectRunningAppIds();
+  if (REAL_HOST) {
+    cachedRunningAppIds = await catalog.detectRunningAppIdsAsync();
+  }
   const running = new Set(mergedRunningApps());
   const toggles = sys.getToggleStates();
   res.json(
-    catalog.listing().map((a) => ({
-      ...a,
-      running: a.kind === 'app' ? running.has(a.id) : false,
-      toggleOn: a.kind === 'toggle' ? Boolean(toggles[a.id]) : undefined,
-    }))
+    catalog.listing().map((a) => {
+      const entry = catalog.get(a.id);
+      const wins = entry ? windowsForCatalogApp(entry) : [];
+      return {
+        ...a,
+        running: a.kind === 'app' ? running.has(a.id) || wins.length > 0 : false,
+        windowCount: wins.length,
+        toggleOn: a.kind === 'toggle' ? Boolean(toggles[a.id]) : undefined,
+      };
+    })
   );
 });
 
@@ -371,6 +431,9 @@ app.put('/api/apps/pinned', requireAuth, (req, res) => {
 
 app.post('/api/launch', requireAuth, async (req, res) => {
   const id = String(req.body?.id ?? '');
+  const requestedWid = req.body?.windowId ? String(req.body.windowId) : '';
+  const forceNewWindow = Boolean(req.body?.newWindow);
+
   if (id.startsWith('folder:') && !catalog.get(id)) {
     catalog.registerFolderTile(id.slice('folder:'.length));
   }
@@ -381,7 +444,7 @@ app.post('/api/launch', requireAuth, async (req, res) => {
   }
 
   if (entry.kind === 'toggle') {
-    const toggled = sys.toggleKey(entry.id);
+    const toggled = await sys.toggleKey(entry.id);
     sys.tray.lastEvent = toggled.label;
     broadcastSys();
     res.json({ ok: true, kind: 'toggle', on: toggled.on, label: toggled.label });
@@ -401,33 +464,86 @@ app.post('/api/launch', requireAuth, async (req, res) => {
   }
 
   if (REAL_HOST) {
-    const matchWin = sys.windows.find(
-      (w) =>
-        w.appId === entry.id ||
-        w.title.toLowerCase().includes(entry.name.toLowerCase()) ||
-        (entry.wmClass && w.title.toLowerCase().includes(entry.wmClass.toLowerCase()))
-    );
-    if (matchWin && (whichCmd('kdotool') || whichCmd('wmctrl'))) {
-      sys.focusWindow(matchWin.id);
+    await sys.refreshHostState();
+  }
+  const wins = windowsForCatalogApp(entry);
+
+  if (requestedWid) {
+    const target = wins.find((w) => w.id === requestedWid) || sys.windows.find((w) => w.id === requestedWid);
+    if (target) {
+      await sys.focusWindow(target.id);
+      sys.tray.lastEvent = `In primo piano: ${target.title}`;
+      broadcastSys();
+      res.json({ ok: true, kind: 'app', action: 'focused', label: `In primo piano: ${target.title}` });
+      return;
+    }
+  }
+
+  if (!forceNewWindow) {
+    if (wins.length === 1) {
+      await sys.focusWindow(wins[0].id);
       sys.tray.lastEvent = `In primo piano: ${entry.name}`;
       broadcastSys();
       res.json({ ok: true, kind: 'app', action: 'focused', label: `Portata in primo piano: ${entry.name}` });
       return;
     }
+    if (wins.length >= 2) {
+      res.json({
+        ok: true,
+        kind: 'choose_window',
+        appId: entry.id,
+        appName: entry.name,
+        windows: wins,
+      });
+      return;
+    }
+  }
 
+  if (REAL_HOST) {
     try {
       await catalog.launchApp(entry);
       cachedRunningAppIds = Array.from(new Set([...cachedRunningAppIds, entry.id]));
       sys.tray.lastEvent = `Avviata: ${entry.name}`;
       broadcastSys();
       setTimeout(() => {
-        cachedRunningAppIds = catalog.detectRunningAppIds();
-        sys.refreshHostState().then(broadcastSys).catch(() => {});
+        Promise.all([catalog.detectRunningAppIdsAsync(), sys.refreshHostState()])
+          .then(([ids]) => {
+            cachedRunningAppIds = ids;
+            broadcastSys();
+          })
+          .catch(() => {});
       }, 1200);
       res.json({ ok: true, kind: 'app', action: 'launched', label: `Avviata: ${entry.name}` });
     } catch (err) {
       res.status(500).json({ detail: `Errore avvio ${entry.name}: ${(err as Error).message}` });
     }
+    return;
+  }
+
+  if (forceNewWindow) {
+    const newWin = {
+      id: `win-${Date.now()}`,
+      appId: entry.id,
+      title: `${entry.name} — Nuova finestra`,
+      desktop: sys.currentDesktop,
+      monitorId: sys.monitors[0]?.id || 'mon-1',
+      minimized: false,
+      focused: true,
+    };
+    sys.windows.unshift(newWin);
+    sys.kwinWindows.unshift({
+      id: newWin.id,
+      resourceClass: entry.id,
+      resourceName: entry.id,
+      desktopFileName: entry.id,
+      title: newWin.title,
+      desktop: newWin.desktop,
+      monitorId: newWin.monitorId,
+      minimized: false,
+      focused: true,
+    });
+    broadcastSys();
+    res.json({ ok: true, kind: 'app', action: 'launched', label: `Nuova finestra: ${entry.name}` });
     return;
   }
 
@@ -442,16 +558,28 @@ app.post('/api/launch', requireAuth, async (req, res) => {
   });
 });
 
-app.post('/api/apps/:appId/close', requireAuth, (req, res) => {
+app.post('/api/apps/:appId/close', requireAuth, async (req, res) => {
   const appId = String(req.params.appId);
   const force = Boolean(req.body?.force);
   const entry = catalog.get(appId);
-  let closed = sys.closeApp(appId, force);
+  let closed = 0;
+
+  if (entry) {
+    const wins = windowsForCatalogApp(entry);
+    if (!force && wins.length > 0) {
+      for (const w of wins) {
+        if (await sys.closeWindow(w.id)) closed += 1;
+      }
+    }
+  }
+
+  closed = Math.max(closed, sys.closeApp(appId, force));
   if (REAL_HOST && entry) {
-    if (catalog.closeAppOnHost(entry, force)) {
+    if ((force || closed === 0) && (await catalog.closeAppOnHost(entry, force))) {
       closed = Math.max(1, closed);
     }
-    cachedRunningAppIds = catalog.detectRunningAppIds();
+    cachedRunningAppIds = await catalog.detectRunningAppIdsAsync();
+    await sys.refreshHostState();
   }
   broadcastSys();
   res.json({ ok: true, closed });
@@ -473,6 +601,39 @@ app.get('/api/icon/:appId', requireAuth, (req, res) => {
 });
 
 // ---------- appunti & link ----------
+
+app.get('/api/clipboard', requireAuth, async (_req, res) => {
+  if (REAL_HOST) await clip.syncFromHost();
+  res.json(clip.getPayload());
+});
+
+app.post('/api/clipboard/clear', requireAuth, async (_req, res) => {
+  await clip.clear();
+  res.json({ ok: true });
+});
+
+app.post('/api/clipboard/paste', requireAuth, async (req, res) => {
+  const item = clip.get(String(req.body?.id ?? ''));
+  if (!item) {
+    res.status(404).json({ detail: 'Elemento non più disponibile' });
+    return;
+  }
+  const mode = String(req.body?.mode || 'paste');
+  if (item.type === 'text') await clip.setText(item.text);
+  else if (item.type === 'image' && item.imageBytes) clip.addImage(item.imageBytes, item.text, item.mime);
+
+  if (REAL_HOST && !sys.tray.paused) {
+    if (mode === 'paste') inputDev.combo('ctrl+v');
+    else if (mode === 'terminal') inputDev.combo('ctrl+shift+v');
+  }
+  const reply =
+    mode === 'copy'
+      ? 'Copiato negli appunti del PC'
+      : mode === 'terminal'
+        ? 'Incollato nel terminale'
+        : 'Incollato sul PC';
+  res.json({ ok: true, msg: reply });
+});
 
 app.get('/api/clipboard/image/:id', requireAuth, (req, res) => {
   const img = clip.getImage(String(req.params.id));
@@ -825,6 +986,26 @@ app.get('/api/system', requireAuth, async (_req, res) => {
   res.json(getSysPayload());
 });
 
+app.post('/api/system/cmd', requireAuth, async (req, res) => {
+  const b = (req.body || {}) as Record<string, unknown>;
+  const messages: Array<Record<string, unknown>> = [];
+  await handleSysCmd(
+    {
+      readyState: 1,
+      OPEN: 1,
+      send: (raw: string) => {
+        try {
+          messages.push(JSON.parse(raw));
+        } catch {
+          // ignore
+        }
+      },
+    } as unknown as WebSocket,
+    b
+  );
+  res.json({ ok: true, sys: getSysPayload(), messages });
+});
+
 app.get('/api/settings', requireAuth, (_req, res) => {
   res.json(sys.settings);
 });
@@ -840,7 +1021,7 @@ app.put('/api/settings', requireAuth, async (req, res) => {
     if (Number.isInteger(p) && p >= 1024 && p <= 65535) sys.settings.port = p;
   }
   if (typeof b.pdfRoots === 'string') {
-    const nextRoots = b.pdfRoots.trim().slice(0, 300) || '~/Documenti';
+    const nextRoots = b.pdfRoots.trim().slice(0, 300);
     if (nextRoots !== sys.settings.pdfRoots) rootsChanged = true;
     sys.settings.pdfRoots = nextRoots;
   }
@@ -854,6 +1035,9 @@ app.put('/api/settings', requireAuth, async (req, res) => {
   if (typeof b.wizardDone === 'boolean') {
     sys.settings.wizardDone = b.wizardDone;
   }
+  if (typeof b.https === 'boolean') {
+    sys.settings.https = b.https;
+  }
   persistConfig();
   if (REAL_HOST && rootsChanged) {
     pdfStore.scanDisk().catch(() => {});
@@ -862,9 +1046,22 @@ app.put('/api/settings', requireAuth, async (req, res) => {
   res.json(sys.settings);
 });
 
-// ---------- WebSocket (/ws) ----------
+// ---------- Server HTTP/HTTPS + WebSocket (/ws) ----------
 
-const server = http.createServer(app);
+const tlsCert =
+  REAL_HOST && (CLI_HTTPS || sys.settings.https)
+    ? ensureHttpsCert(config.dir, getLanIp(), sys.settings.hostName)
+    : null;
+if (tlsCert) sys.httpsActive = true;
+
+const server: http.Server | https.Server = tlsCert
+  ? https.createServer({ key: tlsCert.key, cert: tlsCert.cert }, app)
+  : http.createServer(app);
+
+server.on('connection', (socket) => {
+  socket.setNoDelay(true);
+});
+
 const wss = new WebSocketServer({ noServer: true });
 
 const allClients = new Set<WebSocket>();
@@ -872,10 +1069,9 @@ const clipSubs = new Set<WebSocket>();
 const mediaSubs = new Set<WebSocket>();
 
 function getSysPayload() {
+  sys.updateMediaPlayers(media.getState().players);
   const snap = sys.getSnapshot();
-  if (REAL_HOST) {
-    snap.runningApps = mergedRunningApps();
-  }
+  snap.runningApps = mergedRunningApps();
   return snap;
 }
 
@@ -901,6 +1097,7 @@ media.onChange = (state) => {
   if (state.audioSink && state.audioSink !== sys.activeSink) {
     sys.activeSink = state.audioSink;
   }
+  sys.updateMediaPlayers(state.players);
   const payload = JSON.stringify({ t: 'media', ...state });
   for (const ws of mediaSubs) {
     if (ws.readyState === ws.OPEN) ws.send(payload);
@@ -915,7 +1112,10 @@ async function handleSysCmd(ws: WebSocket, m: Record<string, unknown>): Promise<
   const cmd = String(m.cmd || '');
   switch (cmd) {
     case 'brightness':
-      sys.setBrightness(Number(m.value ?? 80));
+      await sys.setBrightness(
+        Number(m.value ?? 80),
+        typeof m.monitorId === 'string' && m.monitorId ? m.monitorId : undefined
+      );
       break;
     case 'power_profile':
       if (m.profile === 'power-saver' || m.profile === 'balanced' || m.profile === 'performance') {
@@ -924,14 +1124,17 @@ async function handleSysCmd(ws: WebSocket, m: Record<string, unknown>): Promise<
       break;
     case 'display_mode':
       if (m.mode === 'primary' || m.mode === 'extend' || m.mode === 'duplicate' || m.mode === 'secondary') {
-        await sys.setDisplayMode(m.mode);
+        const res = await sys.setDisplayMode(m.mode);
+        if (!res.ok && res.error) {
+          ws.send(JSON.stringify({ t: 'toast', msg: res.error, bad: true }));
+        }
       }
       break;
     case 'pc_theme':
-      sys.setPcTheme(m.theme === 'light' ? 'light' : 'dark');
+      await sys.setPcTheme(m.theme === 'light' ? 'light' : 'dark');
       break;
     case 'toggle':
-      if (typeof m.id === 'string') sys.toggleKey(m.id);
+      if (typeof m.id === 'string') await sys.toggleKey(m.id);
       break;
     case 'wifi_toggle':
       await sys.wifiToggle();
@@ -957,39 +1160,36 @@ async function handleSysCmd(ws: WebSocket, m: Record<string, unknown>): Promise<
       break;
     }
     case 'desktop_switch':
-      if (m.index !== undefined) sys.switchDesktop(Number(m.index));
-      else sys.switchDesktop(m.dir === 'prev' ? 'prev' : 'next');
+      if (m.index !== undefined) await sys.switchDesktop(Number(m.index));
+      else await sys.switchDesktop(m.dir === 'prev' ? 'prev' : 'next');
       break;
     case 'desktop_overview':
-      sys.toggleOverview();
+      await sys.toggleOverview();
       break;
     case 'show_desktop':
-      sys.toggleShowDesktop();
+      await sys.toggleShowDesktop();
       break;
     case 'window_focus':
-      sys.focusWindow(String(m.id || ''));
+      await sys.focusWindow(String(m.id || ''));
       break;
     case 'window_minimize':
-      sys.minimizeWindow(String(m.id || ''));
+      await sys.minimizeWindow(String(m.id || ''));
       break;
     case 'window_move':
-      sys.moveWindow(
+      await sys.moveWindow(
         String(m.id || ''),
         m.desktop !== undefined ? Number(m.desktop) : undefined,
         typeof m.monitorId === 'string' ? m.monitorId : undefined
       );
       break;
     case 'window_close':
-      sys.closeWindow(String(m.id || ''));
+      await sys.closeWindow(String(m.id || ''));
       break;
     case 'window_close_all': {
-      const n = sys.closeAllWindows();
+      const n = await sys.closeAllWindows();
       ws.send(JSON.stringify({ t: 'toast', msg: `Chiuse ${n} finestre` }));
       break;
     }
-    case 'warp_cursor':
-      sys.warpCursor(String(m.monitorId || 'mon-1'), Number(m.x ?? 0.5), Number(m.y ?? 0.5));
-      break;
     case 'printer_pause':
       sys.togglePrinterPause(String(m.id || ''));
       break;
@@ -1023,58 +1223,163 @@ async function handleSysCmd(ws: WebSocket, m: Record<string, unknown>): Promise<
     }
     case 'pres': {
       const act = String(m.action || '');
-      if (act === 'toggle') sys.presentation.active = !sys.presentation.active;
-      else if (act === 'prev') sys.presentation.slide = Math.max(1, sys.presentation.slide - 1);
-      else if (act === 'next') sys.presentation.slide += 1;
-      else if (act === 'black') sys.presentation.blackScreen = !sys.presentation.blackScreen;
-      else if (act === 'laser_toggle') sys.presentation.laserActive = !sys.presentation.laserActive;
-      else if (act === 'laser_move') {
+      if (act === 'focus' && sys.presentation.windowId) {
+        await sys.focusWindow(sys.presentation.windowId);
+      } else if (act === 'prev' || act === 'next') {
+        if (!sys.presentation.detected) {
+          ws.send(
+            JSON.stringify({
+              t: 'toast',
+              msg: 'Nessuna presentazione aperta sul PC (apri Impress, Canva o Google Slides)',
+              bad: true,
+            })
+          );
+          break;
+        }
+        if (REAL_HOST && !sys.presentation.focused && sys.presentation.windowId) {
+          await sys.focusWindow(sys.presentation.windowId);
+          await new Promise((r) => setTimeout(r, 110));
+        }
+        if (act === 'prev') {
+          sys.presentation.slide = Math.max(1, sys.presentation.slide - 1);
+          if (!sys.tray.paused) inputDev.key('left');
+        } else {
+          sys.presentation.slide += 1;
+          if (!sys.tray.paused) inputDev.key('right');
+        }
+      } else if (act === 'black') {
+        sys.presentation.blackScreen = !sys.presentation.blackScreen;
+        const ok = await overlay.send({ cmd: 'black', on: sys.presentation.blackScreen });
+        sys.presentation.overlayReady = overlay.ready;
+        sys.presentation.overlayError = overlay.error;
+        if (!ok) {
+          sys.presentation.blackScreen = false;
+          ws.send(JSON.stringify({ t: 'toast', msg: overlay.error || 'Overlay schermo nero non disponibile', bad: true }));
+        }
+      } else if (act === 'laser_toggle') {
+        sys.presentation.laserActive = !sys.presentation.laserActive;
+        const ok = await overlay.send({
+          cmd: 'laser',
+          active: sys.presentation.laserActive,
+          x: sys.presentation.laserX,
+          y: sys.presentation.laserY,
+        });
+        sys.presentation.overlayReady = overlay.ready;
+        sys.presentation.overlayError = overlay.error;
+        if (!ok) {
+          sys.presentation.laserActive = false;
+          ws.send(JSON.stringify({ t: 'toast', msg: overlay.error || 'Overlay laser non disponibile (installe python3-pyqt6)', bad: true }));
+        }
+      } else if (act === 'laser_move') {
         sys.presentation.laserActive = true;
         sys.presentation.laserX = Math.max(0, Math.min(1, Number(m.x ?? 0.5)));
         sys.presentation.laserY = Math.max(0, Math.min(1, Number(m.y ?? 0.5)));
+        await overlay.send({
+          cmd: 'laser',
+          active: true,
+          x: sys.presentation.laserX,
+          y: sys.presentation.laserY,
+        });
       } else if (act === 'laser_off') {
         sys.presentation.laserActive = false;
+        await overlay.send({ cmd: 'laser', active: false, x: sys.presentation.laserX, y: sys.presentation.laserY });
       }
       break;
     }
-    case 'remote_webcam':
-      sys.remoteDevices.webcamActive = Boolean(m.active);
-      if (m.frame) {
-        sys.remoteDevices.webcamFrames += 1;
-        sys.remoteDevices.webcamLastAt = Date.now();
+    case 'remote_webcam': {
+      const want = Boolean(m.active);
+      sys.remoteDevices.webcamActive = want;
+      if (want) {
+        const res = avBridge.startWebcam();
+        sys.remoteDevices.webcamDevice = res.device || null;
+        sys.remoteDevices.webcamNote = res.error || (res.device ? `Attiva su ${res.device}` : 'Anteprima live sul server');
+        if (m.frame) {
+          avBridge.pushWebcamJpegDataUrl(String(m.frame));
+          sys.remoteDevices.webcamFrames += 1;
+          sys.remoteDevices.webcamLastAt = Date.now();
+        }
+      } else {
+        avBridge.stopWebcam();
+        sys.remoteDevices.webcamNote = null;
       }
       break;
-    case 'remote_mic':
-      sys.remoteDevices.micActive = Boolean(m.active);
+    }
+    case 'remote_mic': {
+      const want = Boolean(m.active);
+      if (want) {
+        const res = await avBridge.startMic();
+        sys.remoteDevices.micActive = res.ok;
+        sys.remoteDevices.micNote = res.ok ? 'Microfono virtuale PipeWire attivo' : res.error || 'Errore microfono virtuale';
+        if (!res.ok) {
+          ws.send(JSON.stringify({ t: 'toast', msg: sys.remoteDevices.micNote, bad: true }));
+        }
+      } else {
+        await avBridge.stopMic();
+        sys.remoteDevices.micActive = false;
+        sys.remoteDevices.micLevel = 0;
+        sys.remoteDevices.micNote = null;
+      }
       if (m.level !== undefined) {
         sys.remoteDevices.micLevel = Math.max(0, Math.min(100, Number(m.level) || 0));
       }
       break;
+    }
   }
   broadcastSys();
 }
 
-function dispatchTvCommand(profile: string, key: string): void {
-  const p = profile.toLowerCase();
+async function dispatchTvCommand(profile: string, key: string): Promise<void> {
+  const p = profile.toLowerCase() as 'youtube' | 'netflix' | 'vlc';
+  const targetWid = sys.tvContext.windowIds[p];
+  if (REAL_HOST && targetWid && sys.tvContext.active !== p) {
+    await sys.focusWindow(targetWid);
+    await new Promise((r) => setTimeout(r, 110));
+  }
+
+  if (key === 'home') {
+    if (p === 'youtube' || p === 'netflix') {
+      const dest = p === 'youtube' ? 'https://www.youtube.com' : 'https://www.netflix.com';
+      inputDev.combo('ctrl+l');
+      await new Promise((r) => setTimeout(r, 40));
+      inputDev.text(dest);
+      await new Promise((r) => setTimeout(r, 40));
+      inputDev.key('enter');
+    } else {
+      inputDev.key('esc');
+    }
+    return;
+  }
+
   if (key === 'playpause') {
-    if (p === 'youtube' || p === 'netflix') inputDev.key('space');
+    if (p === 'youtube') inputDev.key('k');
+    else if (p === 'netflix') inputDev.key('space');
     else media.command({ cmd: 'playpause' }).catch(() => {});
     return;
   }
   if (key === 'volup') { inputDev.key('volumeup'); return; }
   if (key === 'voldown') { inputDev.key('volumedown'); return; }
   if (key === 'mute') { inputDev.key('mute'); return; }
-  if (key === 'fs') { inputDev.key('f'); return; }
+  if (key === 'fs' || key === 'fullscreen') { inputDev.key('f'); return; }
+  if (key === 'skip') {
+    if (p === 'youtube') inputDev.combo('shift+n');
+    else if (p === 'netflix') inputDev.key('s');
+    else media.command({ cmd: 'next' }).catch(() => {});
+    return;
+  }
   if (key === 'subs') {
     inputDev.key(p === 'vlc' ? 'v' : 'c');
     return;
   }
-  if (key === 'rw') {
-    inputDev.key(p === 'youtube' ? 'j' : 'left');
+  if (key === 'rw' || key === 'rw10') {
+    if (p === 'youtube') inputDev.key('j');
+    else if (p === 'vlc') inputDev.combo('alt+left');
+    else inputDev.key('left');
     return;
   }
-  if (key === 'ff') {
-    inputDev.key(p === 'youtube' ? 'l' : 'right');
+  if (key === 'ff' || key === 'ff10') {
+    if (p === 'youtube') inputDev.key('l');
+    else if (p === 'vlc') inputDev.combo('alt+right');
+    else inputDev.key('right');
     return;
   }
   if (key === 'up' || key === 'down' || key === 'left' || key === 'right') {
@@ -1082,15 +1387,20 @@ function dispatchTvCommand(profile: string, key: string): void {
     return;
   }
   if (key === 'ok') {
-    inputDev.key(p === 'youtube' || p === 'netflix' ? 'k' : 'enter');
+    if (p === 'youtube') inputDev.key('k');
+    else if (p === 'netflix') inputDev.key('space');
+    else inputDev.key('enter');
     return;
   }
   if (key === 'back') {
-    inputDev.key('esc');
+    if (p === 'youtube' || p === 'netflix') inputDev.combo('alt+left');
+    else inputDev.key('esc');
     return;
   }
   if (key === 'menu') {
-    inputDev.key(p === 'vlc' ? 'm' : 'esc');
+    if (p === 'vlc') inputDev.key('m');
+    else if (p === 'youtube') inputDev.key('/');
+    else inputDev.key('esc');
   }
 }
 
@@ -1105,6 +1415,9 @@ server.on('upgrade', (req, socket, head) => {
     socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
     socket.destroy();
     return;
+  }
+  if ('setNoDelay' in socket && typeof (socket as { setNoDelay?: unknown }).setNoDelay === 'function') {
+    (socket as { setNoDelay: (noDelay?: boolean) => void }).setNoDelay(true);
   }
   wss.handleUpgrade(req, socket, head, (ws) => {
     wss.emit('connection', ws, req);
@@ -1215,26 +1528,39 @@ wss.on('connection', (ws) => {
       }
     } else if (t === 'sys_sub') {
       if (REAL_HOST) {
-        cachedRunningAppIds = catalog.detectRunningAppIds();
+        cachedRunningAppIds = await catalog.detectRunningAppIdsAsync();
         await sys.refreshHostState();
       }
       ws.send(JSON.stringify({ t: 'sys', ...getSysPayload() }));
     } else if (t === 'sys_cmd') {
       await handleSysCmd(ws, msg);
     } else if (t === 'desktop_switch') {
-      const idx = sys.switchDesktop(msg.dir === 'prev' ? 'prev' : 'next');
+      const idx = await sys.switchDesktop(msg.dir === 'prev' ? 'prev' : 'next');
       broadcastSys();
       ws.send(JSON.stringify({ t: 'toast', msg: `Desktop ${idx}` }));
-    } else if (t === 'warp_cursor') {
-      sys.warpCursor(String(msg.monitorId || 'mon-1'), Number(msg.x ?? 0.5), Number(msg.y ?? 0.5));
-      broadcastSys();
-    } else if (t === 'tv_cmd') {
-      const profile = String(msg.profile || 'VLC').toUpperCase();
-      const key = String(msg.key || '');
-      if (REAL_HOST && !sys.tray.paused) {
-        dispatchTvCommand(profile, key);
+    } else if (t === 'remote_webcam_frame') {
+      if (msg.frame) {
+        avBridge.pushWebcamJpegDataUrl(String(msg.frame));
+        sys.remoteDevices.webcamFrames += 1;
+        sys.remoteDevices.webcamLastAt = Date.now();
+        if (sys.remoteDevices.webcamFrames % 10 === 1) broadcastSys();
       }
-      ws.send(JSON.stringify({ t: 'toast', msg: `${profile}: ${key}` }));
+    } else if (t === 'remote_mic_pcm') {
+      if (msg.pcm) avBridge.pushMicPcmBase64(String(msg.pcm));
+      if (msg.level !== undefined) {
+        sys.remoteDevices.micLevel = Math.max(0, Math.min(100, Number(msg.level) || 0));
+      }
+    } else if (t === 'tv_cmd') {
+      const profile = String(msg.profile || sys.tvContext.active || 'youtube').toLowerCase() as 'youtube' | 'netflix' | 'vlc';
+      const key = String(msg.key || '');
+      if (REAL_HOST && sys.tvContext.available.length === 0) {
+        ws.send(JSON.stringify({ t: 'toast', msg: 'Apri YouTube, Netflix o VLC sul PC per usare il telecomando', bad: true }));
+        return;
+      }
+      if (REAL_HOST && !sys.tray.paused) {
+        await dispatchTvCommand(profile, key);
+      }
+      ws.send(JSON.stringify({ t: 'toast', msg: `${profile.toUpperCase()}: ${key}` }));
     }
   });
 
@@ -1252,6 +1578,7 @@ let sysPollTimer: NodeJS.Timeout | null = null;
 
 async function startServer() {
   await inputDev.start();
+  await sys.start();
   await pdfStore.ensureReady().catch((err) => {
     console.error('[pdf] errore inizializzazione:', err);
   });
@@ -1260,12 +1587,16 @@ async function startServer() {
   media.start();
 
   if (REAL_HOST) {
-    cachedRunningAppIds = catalog.detectRunningAppIds();
+    cachedRunningAppIds = await catalog.detectRunningAppIdsAsync();
     await sys.refreshHostState();
     sysPollTimer = setInterval(() => {
       if (allClients.size > 0) {
-        cachedRunningAppIds = catalog.detectRunningAppIds();
-        sys.refreshHostState().then(broadcastSys).catch(() => {});
+        Promise.all([catalog.detectRunningAppIdsAsync(), sys.refreshHostState()])
+          .then(([ids]) => {
+            cachedRunningAppIds = ids;
+            broadcastSys();
+          })
+          .catch(() => {});
       }
     }, 5000);
   }
@@ -1276,11 +1607,15 @@ async function startServer() {
       return;
     }
 
+    const proto = sys.httpsActive ? 'https' : 'http';
     const lanIp = getLanIp();
-    const pairUrl = `http://${lanIp}:${PORT}/?pin=${pairing.pin}`;
+    const pairUrl = `${proto}://${lanIp}:${PORT}/?pin=${pairing.pin}`;
     console.log('');
     console.log(`=== DeskDeck avviato su ${sys.settings.hostName} ===`);
-    console.log(`Indirizzo locale : http://${lanIp}:${PORT}`);
+    console.log(`Indirizzo locale : ${proto}://${lanIp}:${PORT}`);
+    if (!sys.httpsActive) {
+      console.log(`Nota HTTPS       : usa ./run.sh --https per Webcam/Microfono/Air Mouse su Android`);
+    }
     console.log(`PIN abbinamento  : ${pairing.pin}`);
     console.log(`Config salvata   : ${config.file}`);
     console.log('');
@@ -1298,7 +1633,7 @@ async function startServer() {
 
     const notifyBin = whichCmd('notify-send');
     if (notifyBin) {
-      runCmd(notifyBin, ['DeskDeck attivo', `Indirizzo: http://${lanIp}:${PORT}\nPIN: ${pairing.pin}`], 1500).catch(() => {});
+      runCmd(notifyBin, ['DeskDeck attivo', `Indirizzo: ${proto}://${lanIp}:${PORT}\nPIN: ${pairing.pin}`], 1500).catch(() => {});
     }
   });
 }
@@ -1308,6 +1643,9 @@ function shutdown() {
   clip.stop();
   media.stop();
   inputDev.stop();
+  overlay.stop();
+  avBridge.stopAll().catch(() => {});
+  sys.stop();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 1000).unref();
 }

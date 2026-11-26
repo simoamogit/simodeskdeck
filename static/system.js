@@ -1,6 +1,6 @@
 'use strict';
-/* Sezione Sistema: luminosità, profili, schermi, Wi-Fi/VPN/Bluetooth, finestre, desktop virtuali,
-   webcam/microfono dal telefono, stampanti e alimentazione. */
+/* Sezione Sistema: luminosità per monitor, profili, schermi, Wi-Fi/VPN/Bluetooth, finestre, desktop virtuali,
+   webcam/microfono dal telefono (HTTPS), stampanti e alimentazione. */
 (() => {
   const q = (s) => document.querySelector(s);
   const el = (tag, cls, text) => {
@@ -9,17 +9,72 @@
     if (text !== undefined) e.textContent = text;
     return e;
   };
-  const sendSys = (cmd, extra = {}) => { window.wsSend?.({ t: 'sys_cmd', cmd, ...extra }); };
+
+  function sendSys(cmd, extra = {}) {
+    if (window.wsSend?.({ t: 'sys_cmd', cmd, ...extra })) return;
+    api('/api/system/cmd', { method: 'POST', body: { cmd, ...extra } })
+      .then((res) => {
+        if (res.sys) {
+          document.dispatchEvent(new CustomEvent('sysstate', { detail: res.sys }));
+        }
+        for (const msg of res.messages || []) {
+          if (msg.t === 'toast') toast(msg.msg, !!msg.bad);
+        }
+      })
+      .catch((e) => toast(e.message, true));
+  }
 
   let sys = null;
-  let brightDrag = false;
+  let activeBrightDrag = null;
+
+  function renderBrightnessSliders(s) {
+    if (activeBrightDrag) return;
+    const box = q('#sys-bright-list');
+    if (!box) return;
+    const mons = Array.isArray(s.monitors) && s.monitors.length
+      ? s.monitors
+      : [{ id: '', name: 'Schermo', brightness: s.brightness ?? 80 }];
+
+    box.replaceChildren();
+    for (const m of mons) {
+      const dragKey = m.id || '__single__';
+      const val = Number.isFinite(m.brightness) ? m.brightness : (s.brightness ?? 80);
+      const row = el('label', 'slider-row');
+      const head = el('span');
+      const labelText = mons.length === 1 ? 'Luminosità ' : `Luminosità · ${m.name} `;
+      const valEl = el('strong', '', `${val}%`);
+      head.append(document.createTextNode(labelText), valEl);
+
+      const inp = document.createElement('input');
+      inp.type = 'range';
+      inp.min = '5';
+      inp.max = '100';
+      inp.value = String(val);
+      inp.setAttribute('aria-label', labelText.trim());
+      inp.dataset.monitorId = m.id || '';
+
+      inp.onpointerdown = () => { activeBrightDrag = dragKey; };
+      inp.oninput = () => {
+        valEl.textContent = `${inp.value}%`;
+        sendSys('brightness', { monitorId: m.id || undefined, value: Number(inp.value) });
+      };
+      const endDrag = () => {
+        if (activeBrightDrag === dragKey) activeBrightDrag = null;
+        sendSys('brightness', { monitorId: m.id || undefined, value: Number(inp.value) });
+      };
+      inp.onchange = endDrag;
+      inp.onpointerup = endDrag;
+      inp.onpointercancel = () => { activeBrightDrag = null; };
+
+      row.append(head, inp);
+      box.append(row);
+    }
+  }
 
   function renderSys(s) {
     sys = s;
-    if (!brightDrag) {
-      q('#sys-bright').value = s.brightness;
-      q('#sys-bright-val').textContent = `${s.brightness}%`;
-    }
+    renderBrightnessSliders(s);
+
     q('#sys-dnd').setAttribute('aria-pressed', String(!!s.dnd));
     q('#sys-night').setAttribute('aria-pressed', String(!!s.nightLight));
     q('#sys-pctheme').setAttribute('aria-pressed', String(s.pcTheme === 'light'));
@@ -126,18 +181,22 @@
     // Stampanti e coda (117)
     const prtList = q('#sys-printers');
     prtList.replaceChildren();
-    for (const p of s.printers || []) {
-      const row = el('div', 'item-row');
-      const main = el('div', 'item-row-main');
-      main.append(el('span', 'item-row-title', p.name), el('span', 'item-row-sub', p.status));
-      const btns = el('div', 'mini-bar');
-      const pauseBtn = el('button', 'mini', p.status === 'In pausa' ? 'Riprendi' : 'Pausa');
-      pauseBtn.onclick = () => sendSys('printer_pause', { id: p.id });
-      const testBtn = el('button', 'mini', 'Stampa prova');
-      testBtn.onclick = () => sendSys('printer_test', { id: p.id });
-      btns.append(pauseBtn, testBtn);
-      row.append(main, btns);
-      prtList.append(row);
+    if (!s.printers?.length) {
+      prtList.append(el('p', 'muted small-lbl', 'Nessuna stampante configurata (CUPS).'));
+    } else {
+      for (const p of s.printers) {
+        const row = el('div', 'item-row');
+        const main = el('div', 'item-row-main');
+        main.append(el('span', 'item-row-title', p.name), el('span', 'item-row-sub', p.status));
+        const btns = el('div', 'mini-bar');
+        const pauseBtn = el('button', 'mini', p.status === 'In pausa' ? 'Riprendi' : 'Pausa');
+        pauseBtn.onclick = () => sendSys('printer_pause', { id: p.id });
+        const testBtn = el('button', 'mini', 'Stampa prova');
+        testBtn.onclick = () => sendSys('printer_test', { id: p.id });
+        btns.append(pauseBtn, testBtn);
+        row.append(main, btns);
+        prtList.append(row);
+      }
     }
 
     const jobList = q('#sys-jobs');
@@ -155,15 +214,14 @@
         jobList.append(row);
       }
     }
+
+    const notes = [s.remoteDevices?.webcamNote, s.remoteDevices?.micNote].filter(Boolean);
+    if (notes.length && (camStream || micStream)) {
+      q('#remote-av-status').textContent = notes.join(' · ');
+    }
   }
 
   document.addEventListener('sysstate', (e) => renderSys(e.detail));
-
-  // Eventi controllo sistema
-  const bright = q('#sys-bright');
-  bright.onpointerdown = () => { brightDrag = true; };
-  bright.oninput = () => { q('#sys-bright-val').textContent = `${bright.value}%`; sendSys('brightness', { value: Number(bright.value) }); };
-  bright.onchange = () => { brightDrag = false; sendSys('brightness', { value: Number(bright.value) }); };
 
   q('#sys-dnd').onclick = () => sendSys('toggle', { id: 'toggle:dnd' });
   q('#sys-night').onclick = () => sendSys('toggle', { id: 'toggle:nightlight' });
@@ -209,41 +267,92 @@
   let camTimer = 0;
   let micStream = null;
   let micCtx = null;
-  let micRaf = 0;
+  let micProc = null;
+
+  function int16ToBase64(int16) {
+    const bytes = new Uint8Array(int16.buffer, int16.byteOffset, int16.byteLength);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(bin);
+  }
+
+  function stopCamUi(notify = true) {
+    clearInterval(camTimer);
+    camTimer = 0;
+    if (camStream) {
+      camStream.getTracks().forEach((t) => t.stop());
+      camStream = null;
+    }
+    const video = q('#cam-preview');
+    const btn = q('#cam-stream-btn');
+    video.hidden = true;
+    btn.setAttribute('aria-pressed', 'false');
+    btn.textContent = 'Avvia Webcam';
+    if (notify) sendSys('remote_webcam', { active: false });
+  }
+
+  function stopMicUi(notify = true) {
+    if (micProc) {
+      micProc.disconnect();
+      micProc.onaudioprocess = null;
+      micProc = null;
+    }
+    if (micStream) {
+      micStream.getTracks().forEach((t) => t.stop());
+      micStream = null;
+    }
+    if (micCtx) {
+      micCtx.close().catch(() => {});
+      micCtx = null;
+    }
+    const wrap = q('#mic-meter-wrap');
+    const btn = q('#mic-stream-btn');
+    wrap.hidden = true;
+    btn.setAttribute('aria-pressed', 'false');
+    btn.textContent = 'Avvia Microfono';
+    if (notify) sendSys('remote_mic', { active: false, level: 0 });
+  }
 
   q('#cam-stream-btn').onclick = async () => {
     const btn = q('#cam-stream-btn');
     const video = q('#cam-preview');
     if (camStream) {
-      clearInterval(camTimer);
-      camStream.getTracks().forEach((t) => t.stop());
-      camStream = null;
-      video.hidden = true;
-      btn.setAttribute('aria-pressed', 'false');
-      btn.textContent = 'Avvia Webcam';
-      sendSys('remote_webcam', { active: false });
+      stopCamUi(true);
       q('#remote-av-status').textContent = 'Webcam virtuale disattivata';
       return;
     }
+    if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+      const msg = 'Fotocamera richiede HTTPS: avvia ./run.sh --https sul PC e apri https://… sul telefono.';
+      q('#remote-av-status').textContent = msg;
+      toast(msg, true);
+      return;
+    }
     try {
-      camStream = await navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 240 } });
+      camStream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 } } });
       video.srcObject = camStream;
+      await video.play().catch(() => {});
       video.hidden = false;
       btn.setAttribute('aria-pressed', 'true');
       btn.textContent = 'Ferma Webcam';
       sendSys('remote_webcam', { active: true });
       q('#remote-av-status').textContent = 'Streaming webcam verso il PC attivo';
       const canvas = document.createElement('canvas');
-      canvas.width = 160; canvas.height = 120;
+      canvas.width = 480;
+      canvas.height = 360;
       const cx = canvas.getContext('2d');
       camTimer = setInterval(() => {
-        if (!camStream) return;
-        cx.drawImage(video, 0, 0, 160, 120);
-        sendSys('remote_webcam', { active: true, frame: true });
-      }, 500);
-    } catch {
-      sendSys('remote_webcam', { active: true });
-      q('#remote-av-status').textContent = 'Fotocamera non accessibile (richiede HTTPS o permesso browser)';
+        if (!camStream || !cx || video.videoWidth === 0) return;
+        cx.drawImage(video, 0, 0, 480, 360);
+        const frame = canvas.toDataURL('image/jpeg', 0.65);
+        window.wsSend?.({ t: 'remote_webcam_frame', frame });
+      }, 120);
+    } catch (err) {
+      stopCamUi(false);
+      const msg = `Fotocamera non accessibile (${err?.message || 'permesso negato o HTTPS richiesto'})`;
+      q('#remote-av-status').textContent = msg;
+      toast(msg, true);
     }
   };
 
@@ -251,47 +360,63 @@
     const btn = q('#mic-stream-btn');
     const wrap = q('#mic-meter-wrap');
     if (micStream) {
-      cancelAnimationFrame(micRaf);
-      micStream.getTracks().forEach((t) => t.stop());
-      micStream = null;
-      if (micCtx) { micCtx.close().catch(() => {}); micCtx = null; }
-      wrap.hidden = true;
-      btn.setAttribute('aria-pressed', 'false');
-      btn.textContent = 'Avvia Microfono';
-      sendSys('remote_mic', { active: false, level: 0 });
+      stopMicUi(true);
       q('#remote-av-status').textContent = 'Microfono virtuale disattivato';
+      return;
+    }
+    if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+      const msg = 'Microfono richiede HTTPS: avvia ./run.sh --https sul PC e apri https://… sul telefono.';
+      q('#remote-av-status').textContent = msg;
+      toast(msg, true);
       return;
     }
     try {
       micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      micCtx = new AudioContext();
+      micCtx = new AudioContext({ sampleRate: 16000 });
       const src = micCtx.createMediaStreamSource(micStream);
-      const analyser = micCtx.createAnalyser();
-      analyser.fftSize = 256;
-      src.connect(analyser);
-      const data = new Uint8Array(analyser.frequencyBinCount);
+      const proc = micCtx.createScriptProcessor(2048, 1, 1);
+      micProc = proc;
+      const targetRate = 16000;
+      const srcRate = micCtx.sampleRate || 16000;
+
+      proc.onaudioprocess = (ev) => {
+        if (!micStream) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        let sumSq = 0;
+        for (let i = 0; i < input.length; i++) sumSq += input[i] * input[i];
+        const rms = Math.sqrt(sumSq / input.length);
+        const pct = Math.min(100, Math.round(rms * 380));
+        q('#mic-meter-bar').style.width = `${pct}%`;
+
+        let samples = input;
+        if (Math.abs(srcRate - targetRate) > 100) {
+          const ratio = srcRate / targetRate;
+          const outLen = Math.max(1, Math.floor(input.length / ratio));
+          samples = new Float32Array(outLen);
+          for (let i = 0; i < outLen; i++) {
+            samples[i] = input[Math.min(input.length - 1, Math.floor(i * ratio))];
+          }
+        }
+        const int16 = new Int16Array(samples.length);
+        for (let i = 0; i < samples.length; i++) {
+          const s = Math.max(-1, Math.min(1, samples[i]));
+          int16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+        }
+        window.wsSend?.({ t: 'remote_mic_pcm', pcm: int16ToBase64(int16), level: pct });
+      };
+
+      src.connect(proc);
+      proc.connect(micCtx.destination);
       wrap.hidden = false;
       btn.setAttribute('aria-pressed', 'true');
       btn.textContent = 'Ferma Microfono';
-      sendSys('remote_mic', { active: true, level: 10 });
+      sendSys('remote_mic', { active: true, level: 5 });
       q('#remote-av-status').textContent = 'Streaming microfono verso il PC attivo';
-      let lastSend = 0;
-      const loop = (now) => {
-        if (!micStream) return;
-        analyser.getByteFrequencyData(data);
-        const avg = data.reduce((a, b) => a + b, 0) / data.length;
-        const pct = Math.min(100, Math.round((avg / 128) * 100));
-        q('#mic-meter-bar').style.width = `${pct}%`;
-        if (now - lastSend > 250) {
-          lastSend = now;
-          sendSys('remote_mic', { active: true, level: pct });
-        }
-        micRaf = requestAnimationFrame(loop);
-      };
-      micRaf = requestAnimationFrame(loop);
-    } catch {
-      sendSys('remote_mic', { active: true, level: 0 });
-      q('#remote-av-status').textContent = 'Microfono non accessibile (richiede HTTPS o permesso browser)';
+    } catch (err) {
+      stopMicUi(false);
+      const msg = `Microfono non accessibile (${err?.message || 'permesso negato o HTTPS richiesto'})`;
+      q('#remote-av-status').textContent = msg;
+      toast(msg, true);
     }
   };
 })();

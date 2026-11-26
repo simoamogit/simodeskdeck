@@ -7,6 +7,7 @@ import {
   collapseHome,
   expandHome,
   isRealHost,
+  resolveXdgUserDirs,
   runCmd,
   spawnDetachedWithLog,
   whichCmd,
@@ -152,7 +153,23 @@ export class PdfStore {
 
   constructor(getRoots?: () => string[], realMode = isRealHost()) {
     this.realMode = realMode;
-    this.getRoots = getRoots || (() => ['~/Documenti', '~/Scaricati']);
+    this.getRoots =
+      getRoots ||
+      (() => {
+        const xdg = resolveXdgUserDirs();
+        const dirs = [
+          xdg.documents,
+          xdg.download,
+          xdg.desktop,
+          '~/Documenti',
+          '~/Documents',
+          '~/Scaricati',
+          '~/Downloads',
+          '~/Scrivania',
+          '~/Desktop',
+        ].filter(Boolean) as string[];
+        return Array.from(new Set(dirs));
+      });
   }
 
   async ensureReady(): Promise<void> {
@@ -181,13 +198,38 @@ export class PdfStore {
 
   async scanDisk(): Promise<void> {
     this.files.clear();
-    const roots = this.getRoots()
+    const xdg = resolveXdgUserDirs();
+    const configured = this.getRoots();
+    const candidates = Array.from(
+      new Set([
+        ...configured,
+        ...(xdg.documents ? [xdg.documents] : []),
+        ...(xdg.download ? [xdg.download] : []),
+        ...(xdg.desktop ? [xdg.desktop] : []),
+        '~/Documents',
+        '~/Downloads',
+      ])
+    );
+    let roots = candidates
       .map((r) => expandHome(r.trim()))
       .filter((r) => Boolean(r) && fs.existsSync(r));
+    if (roots.length === 0) {
+      roots = [os.homedir()];
+    }
     const maxFiles = 800;
+    const seenDirs = new Set<string>();
 
     const walk = (dirPath: string, depth: number) => {
       if (depth > 6 || this.files.size >= maxFiles) return;
+      let realDir = dirPath;
+      try {
+        realDir = fs.realpathSync(dirPath);
+      } catch {
+        // ignore
+      }
+      if (seenDirs.has(realDir)) return;
+      seenDirs.add(realDir);
+
       let entries: fs.Dirent[];
       try {
         entries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -198,11 +240,23 @@ export class PdfStore {
         if (this.files.size >= maxFiles) break;
         if (ent.name.startsWith('.') || SKIP_DIRS.has(ent.name)) continue;
         const full = path.join(dirPath, ent.name);
-        if (ent.isDirectory()) {
-          walk(full, depth + 1);
-        } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.pdf')) {
+        let isDir = ent.isDirectory();
+        let isFile = ent.isFile();
+        let st: fs.Stats | null = null;
+        if ((!isDir && !isFile) || ent.isSymbolicLink()) {
           try {
-            const st = fs.statSync(full);
+            st = fs.statSync(full);
+            isDir = st.isDirectory();
+            isFile = st.isFile();
+          } catch {
+            continue;
+          }
+        }
+        if (isDir) {
+          walk(full, depth + 1);
+        } else if (isFile && ent.name.toLowerCase().endsWith('.pdf')) {
+          try {
+            if (!st) st = fs.statSync(full);
             const id = makeId(full);
             this.files.set(id, {
               id,
@@ -221,6 +275,9 @@ export class PdfStore {
     };
 
     for (const r of roots) walk(r, 0);
+    if (this.files.size === 0 && !roots.includes(os.homedir())) {
+      walk(os.homedir(), 0);
+    }
     this.initialized = true;
   }
 

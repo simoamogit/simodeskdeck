@@ -147,17 +147,13 @@
               <span class="muted small-lbl">Diapositiva</span>
               <strong id="pres-slide" class="big-num">1</strong>
             </div>
-            <div class="pres-timer-box">
-              <span class="muted small-lbl">Timer presentazione</span>
-              <strong id="pres-timer" class="big-num">00:00</strong>
-            </div>
-            <div class="pres-timer-btns">
-              <button type="button" id="pres-timer-toggle" class="mini">Avvia</button>
-              <button type="button" id="pres-timer-reset" class="mini">Azzera</button>
+            <div class="pres-state-box">
+              <span id="pres-status-pill" class="pres-status-pill">Nessuna presentazione aperta</span>
+              <button type="button" id="pres-focus-btn" class="mini" hidden>Porta davanti</button>
             </div>
           </div>
           <div id="laser-pad" role="application" aria-label="Puntatore laser" data-testid="laser-pad">
-            <p>Tieni premuto o trascina per muovere il puntatore laser sul PC</p>
+            <p id="laser-pad-hint">Tieni premuto o trascina per muovere il puntatore laser sul PC</p>
             <span id="laser-dot" hidden></span>
           </div>
           <div class="pres-actions">
@@ -172,7 +168,8 @@
 
         <!-- Telecomando TV (26) -->
         <div id="pad-mode-tv" class="pad-subview" hidden>
-          <div class="seg" role="group" aria-label="Profilo telecomando">
+          <p id="tv-empty" class="muted small-lbl" hidden>Apri YouTube, Netflix o VLC sul PC per attivare i comandi TV.</p>
+          <div id="tv-profiles" class="seg" role="group" aria-label="Profilo telecomando">
             <button type="button" data-tvprofile="vlc" aria-pressed="true">VLC</button>
             <button type="button" data-tvprofile="youtube" aria-pressed="false">YouTube</button>
             <button type="button" data-tvprofile="netflix" aria-pressed="false">Netflix</button>
@@ -201,11 +198,11 @@
           </div>
         </div>
 
-        <!-- Mappa monitor (23) -->
+        <!-- Schermi (99) -->
         <div id="pad-mode-monitors" class="pad-subview" hidden>
           <div class="card">
-            <p class="muted" style="margin:0 0 10px">Tocca qualsiasi punto di uno schermo per spostare lì il puntatore del PC.</p>
-            <div id="monitor-map" data-testid="monitor-map"></div>
+            <h3 class="card-title">Schermi collegati</h3>
+            <div id="monitors-info" class="stack-list"></div>
           </div>
           <div class="card">
             <h3 class="card-title">Disposizione schermi</h3>
@@ -309,6 +306,7 @@
             <button type="button" id="file-mkdir" class="mini">+ Cartella</button>
             <label class="mini primary-mini file-lbl">Invia file<input id="file-upload-input" type="file" multiple hidden></label>
           </div>
+          <div id="file-quickdirs" class="mini-bar" aria-label="Cartelle rapide"></div>
         </div>
         <div id="file-list"></div>
       </main>
@@ -356,10 +354,7 @@
         <div class="sys-grid">
           <section class="card">
             <h2 class="card-title">Schermo e Profilo</h2>
-            <label class="slider-row">
-              <span>Luminosità <strong id="sys-bright-val">80%</strong></span>
-              <input id="sys-bright" type="range" min="5" max="100" value="80" aria-label="Luminosità schermo">
-            </label>
+            <div id="sys-bright-list" class="form-stack" style="gap:6px;margin-bottom:10px"></div>
             <div class="toggle-grid">
               <button type="button" class="tog-btn" id="sys-dnd" aria-pressed="false">Non disturbare</button>
               <button type="button" class="tog-btn" id="sys-night" aria-pressed="false">Luce notturna</button>
@@ -489,7 +484,7 @@
             <form id="pc-settings-form" class="form-stack">
               <label>Nome del PC<input id="set-host" type="text" maxlength="40"></label>
               <label>Porta server<input id="set-port" type="number" min="1024" max="65535"></label>
-              <label>Cartelle PDF<input id="set-roots" type="text"></label>
+              <label>Cartelle PDF<input id="set-roots" type="text" placeholder="Auto (Documenti, Scaricati, Home)"></label>
               <label>App per i PDF
                 <select id="set-pdfapp">
                   <option value="pdfcraft">PDFCraft</option>
@@ -611,8 +606,10 @@
   <section id="app-actions-modal" class="modal-backdrop" hidden>
     <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="app-act-title">
       <h2 id="app-act-title">App</h2>
+      <div id="app-act-windows" class="stack-list" hidden></div>
       <div class="form-stack">
         <button type="button" id="app-act-focus" class="primary">Porta in primo piano</button>
+        <button type="button" id="app-act-new" class="k">Apri nuova finestra</button>
         <button type="button" id="app-act-close" class="k">Chiudi app</button>
         <button type="button" id="app-act-kill" class="k danger">Forza chiusura</button>
         <button type="button" id="app-act-unpin" class="k">Rimuovi dal deck</button>
@@ -700,7 +697,7 @@
       </div>
       <div id="wiz-step-2" class="wiz-step" hidden>
         <p>Scegli la cartella principale dei PDF e il tema iniziale.</p>
-        <label>Cartelle PDF<input id="wiz-roots" type="text" value="~/Documenti:~/Scaricati"></label>
+        <label>Cartelle PDF<input id="wiz-roots" type="text" value="" placeholder="Auto (Documenti, Scaricati, Home)"></label>
         <div class="seg" role="group" aria-label="Tema iniziale">
           <button type="button" data-wiztheme="dark" aria-pressed="true">Tema Scuro</button>
           <button type="button" data-wiztheme="light" aria-pressed="false">Tema Chiaro</button>

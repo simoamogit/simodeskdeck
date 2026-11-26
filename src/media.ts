@@ -64,23 +64,51 @@ function makeTrack(
 
 async function execQuiet(bin: string, args: string[], timeout = 1500): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync(bin, args, { timeout, maxBuffer: 4 * 1024 * 1024, env: process.env });
+    const { stdout } = await execFileAsync(bin, args, {
+      timeout,
+      maxBuffer: 4 * 1024 * 1024,
+      env: { ...process.env, LANG: 'C', LC_ALL: 'C' },
+    });
     return String(stdout);
   } catch {
     return null;
   }
 }
 
-function unwrapVariant(val: unknown): unknown {
-  if (val && typeof val === 'object' && 'type' in val && 'data' in val) {
-    return (val as { data: unknown }).data;
+export function unwrapVariant(val: unknown): unknown {
+  if (val && typeof val === 'object' && !Array.isArray(val) && 'type' in val && 'data' in val) {
+    return unwrapVariant((val as { data: unknown }).data);
+  }
+  if (val && typeof val === 'object' && !Array.isArray(val)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      out[k] = unwrapVariant(v);
+    }
+    return out;
   }
   return val;
 }
 
-function busctlValue(rawJson: string): unknown {
+export function parseBusctlScalarJson(rawJson: string): unknown {
   const parsed = JSON.parse(rawJson);
-  return unwrapVariant(parsed);
+  const unwrapped = unwrapVariant(parsed);
+  if (Array.isArray(unwrapped) && unwrapped.length === 1) {
+    return unwrapped[0];
+  }
+  return unwrapped;
+}
+
+export function parseBusctlGetAllJson(rawJson: string): Record<string, unknown> {
+  const parsed = JSON.parse(rawJson) as { type?: string; data?: unknown };
+  let val = parsed && 'data' in parsed ? parsed.data : parsed;
+  if (Array.isArray(val) && val.length > 0) {
+    val = val[0];
+  }
+  const unwrapped = unwrapVariant(val);
+  if (unwrapped && typeof unwrapped === 'object' && !Array.isArray(unwrapped)) {
+    return unwrapped as Record<string, unknown>;
+  }
+  return {};
 }
 
 function classifySink(s: SinkEntry): AudioSinkId {
@@ -104,6 +132,7 @@ export class MediaService {
   private timer: NodeJS.Timeout | null = null;
   private readonly realMode: boolean;
   private hasBusctl = false;
+  private hasPlayerctl = false;
   private hasWpctl = false;
   private hasPactl = false;
   private realActiveTrack: {
@@ -124,10 +153,11 @@ export class MediaService {
       this.volume = 50;
       this.muted = false;
       this.hasBusctl = Boolean(whichCmd('busctl'));
+      this.hasPlayerctl = Boolean(whichCmd('playerctl'));
       this.hasWpctl = Boolean(whichCmd('wpctl'));
       this.hasPactl = Boolean(whichCmd('pactl'));
       console.log(
-        `[media] MPRIS2=${this.hasBusctl ? 'busctl' : 'assente'}, audio=${this.hasWpctl ? 'wpctl' : this.hasPactl ? 'pactl' : 'assente'}`
+        `[media] MPRIS2=${this.hasBusctl ? 'busctl' : this.hasPlayerctl ? 'playerctl' : 'assente'}, audio=${this.hasWpctl ? 'wpctl' : this.hasPactl ? 'pactl' : 'assente'}`
       );
       return;
     }
@@ -304,7 +334,7 @@ export class MediaService {
       }
     } else if (artUrl.startsWith('https://') || artUrl.startsWith('http://')) {
       if (!this.artPromises.has(aid)) {
-        const p = fetch(artUrl, { signal: AbortSignal.timeout(4000) })
+        const p = fetch(artUrl, { signal: AbortSignal.timeout(3500) })
           .then(async (res) => {
             if (!res.ok) return;
             const buf = Buffer.from(await res.arrayBuffer());
@@ -315,7 +345,12 @@ export class MediaService {
           .finally(() => this.artPromises.delete(aid));
         this.artPromises.set(aid, p);
       }
-      return this.artCache.has(aid) ? aid : aid;
+      // Wait briefly on first fetch so cover art is cached immediately when pushed to client
+      const inflight = this.artPromises.get(aid);
+      if (inflight) {
+        await Promise.race([inflight, new Promise((r) => setTimeout(r, 900))]);
+      }
+      return this.artCache.has(aid) ? aid : null;
     }
     return null;
   }
@@ -345,119 +380,165 @@ export class MediaService {
       this.audioSink = classifySink(defSink);
     }
 
-    // 2. Discover MPRIS2 players on D-Bus session bus
-    if (!this.hasBusctl) return;
-    const listOut = await execQuiet('busctl', ['--user', 'list', '--no-legend'], 1200);
-    if (!listOut) {
-      this.players = [];
-      this.activeId = '';
-      this.realActiveTrack = null;
-      return;
-    }
-
-    const services = Array.from(
-      new Set(
-        listOut
-          .split(/\r?\n/)
-          .map((l) => l.trim().split(/\s+/)[0])
-          .filter((name) => name && name.startsWith('org.mpris.MediaPlayer2.'))
-      )
-    );
-
+    // 2. Discover MPRIS2 players via busctl or playerctl
     const discovered: PlayerState[] = [];
-    for (const svc of services) {
-      const idOut = await execQuiet(
-        'busctl',
-        ['--user', '--json=short', 'get-property', svc, '/org/mpris/MediaPlayer2', 'org.mpris.MediaPlayer2', 'Identity'],
-        800
-      );
-      const propsOut = await execQuiet(
-        'busctl',
-        ['--user', '--json=short', 'call', svc, '/org/mpris/MediaPlayer2', 'org.freedesktop.DBus.Properties', 'GetAll', 's', 'org.mpris.MediaPlayer2.Player'],
-        1000
-      );
-      if (!propsOut) continue;
-      let props: Record<string, unknown>;
-      try {
-        props = busctlValue(propsOut) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
 
-      let name = svc.replace('org.mpris.MediaPlayer2.', '').split('.')[0];
-      name = name.charAt(0).toUpperCase() + name.slice(1);
-      if (idOut) {
-        try {
-          const parsedId = String(busctlValue(idOut) || '').trim();
-          if (parsedId) name = parsedId;
-        } catch {
-          // keep fallback name
+    if (this.hasBusctl) {
+      const listOut = await execQuiet('busctl', ['--user', 'list', '--no-legend'], 1200);
+      if (listOut) {
+        const services = Array.from(
+          new Set(
+            listOut
+              .split(/\r?\n/)
+              .map((l) => l.trim().split(/\s+/)[0])
+              .filter((name) => name && name.startsWith('org.mpris.MediaPlayer2.'))
+          )
+        );
+
+        for (const svc of services) {
+          const [idOut, propsOut, posOut] = await Promise.all([
+            execQuiet('busctl', ['--user', '--json=short', 'get-property', svc, '/org/mpris/MediaPlayer2', 'org.mpris.MediaPlayer2', 'Identity'], 800),
+            execQuiet('busctl', ['--user', '--json=short', 'call', svc, '/org/mpris/MediaPlayer2', 'org.freedesktop.DBus.Properties', 'GetAll', 's', 'org.mpris.MediaPlayer2.Player'], 1000),
+            execQuiet('busctl', ['--user', '--json=short', 'get-property', svc, '/org/mpris/MediaPlayer2', 'org.mpris.MediaPlayer2.Player', 'Position'], 800),
+          ]);
+          if (!propsOut) continue;
+          let props: Record<string, unknown>;
+          try {
+            props = parseBusctlGetAllJson(propsOut);
+          } catch {
+            continue;
+          }
+
+          let name = svc.replace('org.mpris.MediaPlayer2.', '').split('.')[0];
+          name = name.charAt(0).toUpperCase() + name.slice(1);
+          if (idOut) {
+            try {
+              const parsedId = String(parseBusctlScalarJson(idOut) || '').trim();
+              if (parsedId) name = parsedId;
+            } catch {
+              // keep fallback name
+            }
+          }
+
+          const rawStatus = String(unwrapVariant(props.PlaybackStatus) || 'Stopped');
+          const status: PlayerState['status'] =
+            rawStatus === 'Playing' ? 'Playing' : rawStatus === 'Paused' ? 'Paused' : 'Stopped';
+          let posUs = Number(unwrapVariant(props.Position) || 0);
+          if ((!posUs || Number.isNaN(posUs)) && posOut) {
+            try {
+              posUs = Number(parseBusctlScalarJson(posOut) || 0);
+            } catch {
+              posUs = 0;
+            }
+          }
+          const rate = Number(unwrapVariant(props.Rate) || 1) || 1;
+          const shuffleRaw = unwrapVariant(props.Shuffle);
+          const shuffle = typeof shuffleRaw === 'boolean' ? shuffleRaw : null;
+          const loopRaw = unwrapVariant(props.LoopStatus);
+          const loop =
+            loopRaw === 'None' || loopRaw === 'Playlist' || loopRaw === 'Track' ? loopRaw : null;
+
+          const meta = (unwrapVariant(props.Metadata) || {}) as Record<string, unknown>;
+          const title = String(unwrapVariant(meta['xesam:title']) || '');
+          const artistVal = unwrapVariant(meta['xesam:artist']);
+          const artist = Array.isArray(artistVal) ? artistVal.map(unwrapVariant).map(String).filter(Boolean).join(', ') : String(artistVal || '');
+          const album = String(unwrapVariant(meta['xesam:album']) || '');
+          const lenUs = Number(unwrapVariant(meta['mpris:length']) || 0);
+          const lengthSec = lenUs > 0 ? Math.round(lenUs / 1_000_000) : 0;
+          const artUrl = String(unwrapVariant(meta['mpris:artUrl']) || '');
+          const trackId = String(unwrapVariant(meta['mpris:trackid']) || '');
+          const artId = artUrl ? await this.cacheArtwork(artUrl) : null;
+          const lowerSvc = svc.toLowerCase();
+          const isVideo =
+            lowerSvc.includes('vlc') ||
+            lowerSvc.includes('mpv') ||
+            lowerSvc.includes('kodi') ||
+            lowerSvc.includes('celluloid') ||
+            Boolean(title && !album && lengthSec > 300);
+
+          const prev = this.players.find((p) => p.id === svc);
+          discovered.push({
+            id: svc,
+            name,
+            status,
+            trackIndex: 0,
+            position: Math.max(0, posUs / 1_000_000),
+            shuffle,
+            loop,
+            rate,
+            subtitles: prev?.subtitles ?? false,
+            fullscreen: prev?.fullscreen ?? false,
+            lastUpdatedAt: Date.now(),
+            trackId,
+            artId,
+            can: {
+              play: unwrapVariant(props.CanPlay) !== false,
+              pause: unwrapVariant(props.CanPause) !== false,
+              next: unwrapVariant(props.CanGoNext) !== false,
+              prev: unwrapVariant(props.CanGoPrevious) !== false,
+              seek: unwrapVariant(props.CanSeek) !== false,
+            },
+            tracks: [
+              {
+                title: title || name,
+                artist,
+                album,
+                length: lengthSec,
+                isVideo,
+                colors: [[45, 76, 160], [26, 30, 35], [111, 207, 151]],
+                artId: artId || '',
+              },
+            ],
+          });
         }
       }
+    }
 
-      const rawStatus = String(unwrapVariant(props.PlaybackStatus) || 'Stopped');
-      const status: PlayerState['status'] =
-        rawStatus === 'Playing' ? 'Playing' : rawStatus === 'Paused' ? 'Paused' : 'Stopped';
-      const posUs = Number(unwrapVariant(props.Position) || 0);
-      const rate = Number(unwrapVariant(props.Rate) || 1) || 1;
-      const shuffleRaw = unwrapVariant(props.Shuffle);
-      const shuffle = typeof shuffleRaw === 'boolean' ? shuffleRaw : null;
-      const loopRaw = unwrapVariant(props.LoopStatus);
-      const loop =
-        loopRaw === 'None' || loopRaw === 'Playlist' || loopRaw === 'Track' ? loopRaw : null;
-
-      const meta = (unwrapVariant(props.Metadata) || {}) as Record<string, unknown>;
-      const title = String(unwrapVariant(meta['xesam:title']) || '');
-      const artistVal = unwrapVariant(meta['xesam:artist']);
-      const artist = Array.isArray(artistVal) ? artistVal.map(String).join(', ') : String(artistVal || '');
-      const album = String(unwrapVariant(meta['xesam:album']) || '');
-      const lenUs = Number(unwrapVariant(meta['mpris:length']) || 0);
-      const lengthSec = lenUs > 0 ? Math.round(lenUs / 1_000_000) : 0;
-      const artUrl = String(unwrapVariant(meta['mpris:artUrl']) || '');
-      const trackId = String(unwrapVariant(meta['mpris:trackid']) || '');
-      const artId = artUrl ? await this.cacheArtwork(artUrl) : null;
-      const lowerSvc = svc.toLowerCase();
-      const isVideo =
-        lowerSvc.includes('vlc') ||
-        lowerSvc.includes('mpv') ||
-        lowerSvc.includes('kodi') ||
-        lowerSvc.includes('celluloid') ||
-        Boolean(title && !album && lengthSec > 300);
-
-      const prev = this.players.find((p) => p.id === svc);
-      discovered.push({
-        id: svc,
-        name,
-        status,
-        trackIndex: 0,
-        position: Math.max(0, posUs / 1_000_000),
-        shuffle,
-        loop,
-        rate,
-        subtitles: prev?.subtitles ?? false,
-        fullscreen: prev?.fullscreen ?? false,
-        lastUpdatedAt: Date.now(),
-        trackId,
-        artId,
-        can: {
-          play: unwrapVariant(props.CanPlay) !== false,
-          pause: unwrapVariant(props.CanPause) !== false,
-          next: unwrapVariant(props.CanGoNext) !== false,
-          prev: unwrapVariant(props.CanGoPrevious) !== false,
-          seek: unwrapVariant(props.CanSeek) !== false,
-        },
-        tracks: [
-          {
-            title: title || name,
-            artist,
-            album,
-            length: lengthSec,
-            isVideo,
-            colors: [[45, 76, 160], [26, 30, 35], [111, 207, 151]],
-            artId: artId || '',
-          },
-        ],
-      });
+    if (discovered.length === 0 && this.hasPlayerctl) {
+      const pList = await execQuiet('playerctl', ['-l'], 900);
+      if (pList) {
+        for (const pName of pList.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+          const out = await execQuiet(
+            'playerctl',
+            ['-p', pName, 'metadata', '--format', '{{status}}\t{{title}}\t{{artist}}\t{{album}}\t{{mpris:length}}\t{{position}}\t{{mpris:artUrl}}'],
+            900
+          );
+          if (!out) continue;
+          const [rawSt, title, artist, album, lenStr, posStr, artUrl] = out.split('\t');
+          const status: PlayerState['status'] = rawSt === 'Playing' ? 'Playing' : rawSt === 'Paused' ? 'Paused' : 'Stopped';
+          const lenSec = Number(lenStr || 0) > 0 ? Math.round(Number(lenStr) / 1_000_000) : 0;
+          const posSec = Number(posStr || 0) > 0 ? Number(posStr) / 1_000_000 : 0;
+          const artId = artUrl?.trim() ? await this.cacheArtwork(artUrl.trim()) : null;
+          const svcId = `org.mpris.MediaPlayer2.${pName}`;
+          const niceName = pName.split('.')[0];
+          discovered.push({
+            id: svcId,
+            name: niceName.charAt(0).toUpperCase() + niceName.slice(1),
+            status,
+            trackIndex: 0,
+            position: posSec,
+            shuffle: null,
+            loop: null,
+            rate: 1,
+            subtitles: false,
+            fullscreen: false,
+            lastUpdatedAt: Date.now(),
+            artId,
+            can: { play: true, pause: true, next: true, prev: true, seek: lenSec > 0 },
+            tracks: [
+              {
+                title: (title || niceName).trim(),
+                artist: (artist || '').trim(),
+                album: (album || '').trim(),
+                length: lenSec,
+                isVideo: pName.includes('vlc') || pName.includes('mpv'),
+                colors: [[45, 76, 160], [26, 30, 35], [111, 207, 151]],
+                artId: artId || '',
+              },
+            ],
+          });
+        }
+      }
     }
 
     this.players = discovered;

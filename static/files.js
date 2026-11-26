@@ -21,6 +21,15 @@
       renderFiles();
     } catch (e) {
       toast(e.message, true);
+      const list = q('#file-list');
+      list.replaceChildren();
+      const box = el('div', 'file-retry-box');
+      box.append(el('p', '', e.message || 'Errore lettura cartella'));
+      const retry = el('button', 'mini primary-mini', 'Riprova');
+      retry.type = 'button';
+      retry.onclick = () => loadDir(currentDir);
+      box.append(retry);
+      list.append(box);
     }
   }
 
@@ -101,6 +110,20 @@
     if (!dirState) return;
     q('#file-path').textContent = dirState.path;
     q('#file-up').disabled = !dirState.parent;
+
+    const qdBox = q('#file-quickdirs');
+    if (qdBox) {
+      qdBox.replaceChildren();
+      const quicks = Array.isArray(dirState.quickDirs) ? dirState.quickDirs : [];
+      for (const d of quicks) {
+        const b = el('button', 'mini', d.label);
+        b.type = 'button';
+        b.setAttribute('aria-pressed', String(d.path === dirState.path));
+        b.onclick = () => loadDir(d.path);
+        qdBox.append(b);
+      }
+    }
+
     const list = q('#file-list');
     list.replaceChildren();
 

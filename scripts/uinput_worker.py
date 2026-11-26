@@ -2,6 +2,7 @@
 """Micro-worker persistente per mouse e tastiera virtuali su /dev/uinput (evdev)."""
 import json
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -234,26 +235,62 @@ def resolve_key(name):
     return None
 
 
-for line in sys.stdin:
+pending_lines = []
+
+
+def next_msg():
+    if pending_lines:
+        return pending_lines.pop(0)
+    line = sys.stdin.readline()
+    if not line:
+        return None
     line = line.strip()
     if not line:
-        continue
+        return {}
     try:
-        msg = json.loads(line)
+        return json.loads(line)
     except Exception:
+        return {}
+
+
+while True:
+    msg = next_msg()
+    if msg is None:
+        break
+    if not msg:
         continue
 
     t = msg.get("t")
     if t == "layout":
         layout = str(msg.get("layout", "it")).lower()
     elif t == "move":
-        dx = int(round(float(msg.get("dx", 0))))
-        dy = int(round(float(msg.get("dy", 0))))
-        if dx:
-            mouse.write(e.EV_REL, e.REL_X, dx)
-        if dy:
-            mouse.write(e.EV_REL, e.REL_Y, dy)
-        if dx or dy:
+        dx = float(msg.get("dx", 0))
+        dy = float(msg.get("dy", 0))
+        # Coalesce any immediately buffered consecutive move frames so lag never accumulates
+        while select.select([sys.stdin], [], [], 0)[0]:
+            nxt = sys.stdin.readline()
+            if not nxt:
+                break
+            nxt = nxt.strip()
+            if not nxt:
+                continue
+            try:
+                nxt_msg = json.loads(nxt)
+            except Exception:
+                continue
+            if nxt_msg.get("t") == "move":
+                dx += float(nxt_msg.get("dx", 0))
+                dy += float(nxt_msg.get("dy", 0))
+            else:
+                pending_lines.append(nxt_msg)
+                break
+        ix = int(round(dx))
+        iy = int(round(dy))
+        if ix:
+            mouse.write(e.EV_REL, e.REL_X, ix)
+        if iy:
+            mouse.write(e.EV_REL, e.REL_Y, iy)
+        if ix or iy:
             mouse.syn()
     elif t == "scroll":
         scroll_rem_x += float(msg.get("dx", 0)) / 14.0

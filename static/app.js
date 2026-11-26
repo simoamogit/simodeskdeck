@@ -342,6 +342,10 @@ async function launch(a, b) {
   b.classList.add('busy');
   try {
     const res = await api('/api/launch', { method: 'POST', body: { id: a.id } });
+    if (res.kind === 'choose_window') {
+      openAppActions(a, res.windows || []);
+      return;
+    }
     toast(res.label || `Richiesta inviata: ${a.name}`);
     if (res.kind === 'folder' && res.path && window.openPcFolder) {
       window.openPcFolder(res.path);
@@ -417,19 +421,87 @@ function syncDeckFromSys(sys) {
 }
 document.addEventListener('sysstate', (e) => syncDeckFromSys(e.detail));
 
-function openAppActions(a) {
+function openAppActions(a, explicitWindows = null) {
   const modal = $('#app-actions-modal');
   $('#app-act-title').textContent = a.name;
-  const isRun = (lastSysState?.runningApps || []).includes(a.id) || a.running;
-  $('#app-act-focus').textContent = isRun ? 'Porta in primo piano' : 'Avvia app';
+
+  let wins = Array.isArray(explicitWindows) ? explicitWindows : (Array.isArray(a.windows) ? a.windows : []);
+  if (!wins.length && lastSysState?.windows?.length) {
+    const shortId = a.id.split('.').pop().toLowerCase();
+    wins = lastSysState.windows.filter((w) => {
+      const widApp = String(w.appId || '').toLowerCase();
+      return widApp === a.id.toLowerCase() || widApp === shortId || w.title.toLowerCase().includes(a.name.toLowerCase());
+    });
+  }
+
+  const isRun = (lastSysState?.runningApps || []).includes(a.id) || a.running || wins.length > 0;
+  const winBox = $('#app-act-windows');
+  winBox.replaceChildren();
+  winBox.hidden = wins.length === 0;
+  for (const w of wins) {
+    const row = document.createElement('div');
+    row.className = 'item-row';
+    const main = document.createElement('div');
+    main.className = 'item-row-main';
+    const ttl = document.createElement('span');
+    ttl.className = 'item-row-title';
+    ttl.textContent = w.title || a.name;
+    const sub = document.createElement('span');
+    sub.className = 'item-row-sub';
+    sub.textContent = `Desktop ${w.desktop || 1}${w.focused ? ' · Attiva' : w.minimized ? ' · Minimizzata' : ''}`;
+    main.append(ttl, sub);
+
+    const btns = document.createElement('div');
+    btns.className = 'mini-bar';
+    const fBtn = document.createElement('button');
+    fBtn.type = 'button';
+    fBtn.className = 'mini primary-mini';
+    fBtn.textContent = 'Davanti';
+    fBtn.onclick = async () => {
+      modal.hidden = true;
+      const r = await api('/api/launch', { method: 'POST', body: { id: a.id, windowId: w.id } });
+      toast(r.label || `In primo piano: ${w.title}`);
+      await loadDeck();
+    };
+    const cBtn = document.createElement('button');
+    cBtn.type = 'button';
+    cBtn.className = 'mini danger';
+    cBtn.textContent = '×';
+    cBtn.setAttribute('aria-label', `Chiudi ${w.title}`);
+    cBtn.onclick = async () => {
+      await api('/api/system/cmd', { method: 'POST', body: { cmd: 'window_close', id: w.id } });
+      modal.hidden = true;
+      toast(`Chiusa finestra: ${w.title}`);
+      await loadDeck();
+    };
+    btns.append(fBtn, cBtn);
+    row.append(main, btns);
+    winBox.append(row);
+  }
+
+  const focusBtn = $('#app-act-focus');
+  const newBtn = $('#app-act-new');
+  if (wins.length >= 2) {
+    focusBtn.hidden = true;
+  } else {
+    focusBtn.hidden = false;
+    focusBtn.textContent = isRun ? 'Porta in primo piano' : 'Avvia app';
+  }
+  newBtn.hidden = a.kind !== 'app';
   $('#app-act-close').disabled = !isRun;
   $('#app-act-kill').disabled = !isRun;
   modal.hidden = false;
 
-  $('#app-act-focus').onclick = async () => {
+  focusBtn.onclick = async () => {
     modal.hidden = true;
-    await api('/api/launch', { method: 'POST', body: { id: a.id } });
-    toast(isRun ? `Portata in primo piano: ${a.name}` : `Avviata: ${a.name}`);
+    const r = await api('/api/launch', { method: 'POST', body: { id: a.id, windowId: wins[0]?.id } });
+    toast(r.label || (isRun ? `Portata in primo piano: ${a.name}` : `Avviata: ${a.name}`));
+    await loadDeck();
+  };
+  newBtn.onclick = async () => {
+    modal.hidden = true;
+    const r = await api('/api/launch', { method: 'POST', body: { id: a.id, newWindow: true } });
+    toast(r.label || `Nuova finestra: ${a.name}`);
     await loadDeck();
   };
   $('#app-act-close').onclick = async () => {
@@ -658,7 +730,7 @@ function openWizard() {
   wizStep = 1;
   $('#wiz-host').value = $('#set-host').value || 'DeskDeck-PC';
   $('#wiz-layout').value = $('#set-layout').value || 'it';
-  $('#wiz-roots').value = $('#set-roots').value || '~/Documenti:~/Scaricati';
+  $('#wiz-roots').value = $('#set-roots').value || '';
   renderWizardStep();
   $('#wizard-modal').hidden = false;
 }

@@ -38,7 +38,11 @@ function findQdbus(): string | null {
 
 async function execQuiet(bin: string, args: string[], timeout = 1500): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync(bin, args, { timeout, maxBuffer: 4 * 1024 * 1024, env: process.env });
+    const { stdout } = await execFileAsync(bin, args, {
+      timeout,
+      maxBuffer: 4 * 1024 * 1024,
+      env: { ...process.env, LANG: 'C', LC_ALL: 'C' },
+    });
     return String(stdout);
   } catch {
     return null;
@@ -89,6 +93,7 @@ export class ClipboardService {
   private readonly realMode: boolean;
   private timer: NodeJS.Timeout | null = null;
   private qdbusBin: string | null = null;
+  private hasBusctl = false;
   private hasWlPaste = false;
   private hasWlCopy = false;
   private lastFingerprint = '';
@@ -110,11 +115,12 @@ export class ClipboardService {
     }
 
     this.qdbusBin = findQdbus();
+    this.hasBusctl = Boolean(whichCmd('busctl'));
     this.hasWlPaste = Boolean(whichCmd('wl-paste'));
     this.hasWlCopy = Boolean(whichCmd('wl-copy'));
 
     const parts: string[] = [];
-    if (this.qdbusBin) parts.push('Klipper KDE');
+    if (this.qdbusBin || this.hasBusctl) parts.push('Klipper KDE');
     if (this.hasWlPaste || this.hasWlCopy) parts.push('wl-clipboard');
     if (parts.length) {
       this.backend = parts.join(' + ');
@@ -144,41 +150,90 @@ export class ClipboardService {
     }
   }
 
+  private async klipperGetItem(i: number): Promise<string | null> {
+    if (this.hasBusctl) {
+      const out = await execQuiet(
+        'busctl',
+        ['--user', '--json=short', 'call', 'org.kde.klipper', '/klipper', 'org.kde.klipper.klipper', 'getClipboardHistoryItem', 'i', String(i)],
+        600
+      );
+      if (out) {
+        try {
+          const p = JSON.parse(out);
+          const v = Array.isArray(p.data) ? p.data[0] : p.data;
+          if (typeof v === 'string') return v;
+        } catch { /* ignore */ }
+      }
+    }
+    if (this.qdbusBin) {
+      const txt = await execQuiet(
+        this.qdbusBin,
+        ['org.kde.klipper', '/klipper', 'org.kde.klipper.klipper.getClipboardHistoryItem', String(i)],
+        600
+      );
+      if (txt !== null) return txt.replace(/\r?\n$/, '');
+    }
+    return null;
+  }
+
+  private async klipperGetContents(): Promise<string | null> {
+    if (this.hasBusctl) {
+      const out = await execQuiet(
+        'busctl',
+        ['--user', '--json=short', 'call', 'org.kde.klipper', '/klipper', 'org.kde.klipper.klipper', 'getClipboardContents'],
+        600
+      );
+      if (out) {
+        try {
+          const p = JSON.parse(out);
+          const v = Array.isArray(p.data) ? p.data[0] : p.data;
+          if (typeof v === 'string') return v;
+        } catch { /* ignore */ }
+      }
+    }
+    if (this.qdbusBin) {
+      const txt = await execQuiet(
+        this.qdbusBin,
+        ['org.kde.klipper', '/klipper', 'org.kde.klipper.klipper.getClipboardContents'],
+        600
+      );
+      if (txt !== null) return txt.replace(/\r?\n$/, '');
+    }
+    return null;
+  }
+
   async syncFromHost(): Promise<void> {
     if (!this.realMode) return;
 
     const collected: ClipboardItem[] = [];
 
-    // Preserve any existing captured images first, unless replaced by a newer image on clipboard
     if (this.hasWlPaste) {
-      const types = await execQuiet('wl-paste', ['--list-types'], 900);
+      const types = await execQuiet('wl-paste', ['--list-types'], 800);
       if (types && types.includes('image/png')) {
-        const imgBuf = await execRawQuiet('wl-paste', ['--type', 'image/png'], 1500);
+        const imgBuf = await execRawQuiet('wl-paste', ['--type', 'image/png'], 1400);
         if (imgBuf && imgBuf.length > 24) {
           collected.push(makeImageItem(imgBuf, `Screenshot (${Math.round(imgBuf.length / 1024)} KB)`, 'image/png'));
         }
       }
     }
 
-    if (this.qdbusBin) {
+    if (this.hasBusctl || this.qdbusBin) {
       for (let i = 0; i < 10; i++) {
-        const txt = await execQuiet(this.qdbusBin, ['org.kde.klipper', '/klipper', 'getClipboardHistoryItem', String(i)], 700);
-        if (txt === null) break;
-        const clean = txt.replace(/\r?\n$/, '');
+        const clean = await this.klipperGetItem(i);
+        if (clean === null) break;
         if (clean.trim()) collected.push(makeTextItem(clean));
       }
       if (collected.filter((x) => x.type === 'text').length === 0) {
-        const cur = await execQuiet(this.qdbusBin, ['org.kde.klipper', '/klipper', 'getClipboardContents'], 700);
-        if (cur && cur.trim()) collected.push(makeTextItem(cur.replace(/\r?\n$/, '')));
+        const cur = await this.klipperGetContents();
+        if (cur && cur.trim()) collected.push(makeTextItem(cur));
       }
     }
 
     if (collected.filter((x) => x.type === 'text').length === 0 && this.hasWlPaste) {
-      const cur = await execQuiet('wl-paste', ['--no-newline'], 900);
+      const cur = await execQuiet('wl-paste', ['--no-newline'], 800);
       if (cur && cur.trim()) collected.push(makeTextItem(cur));
     }
 
-    // Keep previous images we haven't seen overwritten if still under limit
     const existingImages = this.items.filter((i) => i.type === 'image');
     const merged = [...collected, ...existingImages, ...this.items.filter((i) => i.type === 'text')];
     const prevFp = this.lastFingerprint;
@@ -240,8 +295,18 @@ export class ClipboardService {
 
     if (this.realMode) {
       writeWlCopy(clean);
-      if (this.qdbusBin) {
-        await execQuiet(this.qdbusBin, ['org.kde.klipper', '/klipper', 'setClipboardContents', clean], 900);
+      if (this.hasBusctl) {
+        await execQuiet(
+          'busctl',
+          ['--user', 'call', 'org.kde.klipper', '/klipper', 'org.kde.klipper.klipper', 'setClipboardContents', 's', clean],
+          900
+        );
+      } else if (this.qdbusBin) {
+        await execQuiet(
+          this.qdbusBin,
+          ['org.kde.klipper', '/klipper', 'org.kde.klipper.klipper.setClipboardContents', clean],
+          900
+        );
       }
     }
 
@@ -260,7 +325,11 @@ export class ClipboardService {
   }
 
   async openUrl(url: string): Promise<string> {
-    const clean = url.trim();
+    let clean = url.trim();
+    if (!clean) throw new Error('Inserisci un indirizzo http:// o https://');
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(clean)) {
+      clean = `https://${clean}`;
+    }
     const parsed = new URL(clean);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw new Error('Inserisci un indirizzo http:// o https://');
@@ -286,8 +355,10 @@ export class ClipboardService {
 
   async clear(): Promise<void> {
     if (this.realMode) {
-      if (this.qdbusBin) {
-        await execQuiet(this.qdbusBin, ['org.kde.klipper', '/klipper', 'clearClipboardHistory'], 900);
+      if (this.hasBusctl) {
+        await execQuiet('busctl', ['--user', 'call', 'org.kde.klipper', '/klipper', 'org.kde.klipper.klipper', 'clearClipboardHistory'], 900);
+      } else if (this.qdbusBin) {
+        await execQuiet(this.qdbusBin, ['org.kde.klipper', '/klipper', 'org.kde.klipper.klipper.clearClipboardHistory'], 900);
       }
       if (whichCmd('wl-copy')) {
         await execQuiet('wl-copy', ['--clear'], 900);

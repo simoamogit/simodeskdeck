@@ -42,7 +42,10 @@
     if (name !== 'pad') closeKeyboard();
     connect();
     document.dispatchEvent(new CustomEvent('viewchange', { detail: name }));
-    if (name === 'clip') send({ t: 'clip_sub' });
+    if (name === 'clip') {
+      send({ t: 'clip_sub' });
+      refreshClipboard();
+    }
     if (name === 'music') send({ t: 'media_sub' });
     if (name === 'sys' || name === 'pad') send({ t: 'sys_sub' });
   }
@@ -54,7 +57,7 @@
   const wrap = q('#views-wrap');
   wrap.addEventListener('touchstart', (e) => {
     if (e.touches.length !== 1) { swipe = null; return; }
-    if (e.target.closest('#touch, #laser-pad, #sig-canvas, #page-scroll, #monitor-map, input[type="range"]')) {
+    if (e.target.closest('#touch, #laser-pad, #sig-canvas, #page-scroll, input[type="range"]')) {
       swipe = null;
       return;
     }
@@ -108,8 +111,9 @@
         lastSys = m;
         if (m.tray?.paused) setConn('paused', 'In pausa');
         else if (ws && ws.readyState === 1) setConn('on', 'Connesso');
-        renderMonitorMap(m);
+        renderMonitorsInfo(m);
         syncPresentation(m);
+        syncTvContext(m);
         document.dispatchEvent(new CustomEvent('sysstate', { detail: m }));
         return;
       }
@@ -159,7 +163,12 @@
       const mode = b.dataset.padmode;
       document.querySelectorAll('[data-padmode]').forEach((x) => x.setAttribute('aria-pressed', String(x.dataset.padmode === mode)));
       for (const [k, el] of Object.entries(padSubViews)) el.hidden = k !== mode;
-      if (mode === 'monitors' && lastSys) renderMonitorMap(lastSys);
+      if (lastSys) {
+        if (mode === 'monitors') renderMonitorsInfo(lastSys);
+        if (mode === 'pres') syncPresentation(lastSys);
+        if (mode === 'tv') syncTvContext(lastSys);
+      }
+      send({ t: 'sys_sub' });
     };
   });
 
@@ -181,19 +190,18 @@
     badgeTimer = setTimeout(() => { badge.hidden = true; }, 1100);
   }
 
-  let pendX = 0, pendY = 0, moveRaf = 0;
+  let pendX = 0, pendY = 0;
   let scrX = 0, scrY = 0, scrRaf = 0;
 
   function flushMove() {
-    moveRaf = 0;
     const ix = Math.trunc(pendX), iy = Math.trunc(pendY);
     if (ix || iy) { send({ t: 'move', dx: ix, dy: iy }); pendX -= ix; pendY -= iy; }
   }
   function moveBy(dx, dy) {
-    const gain = parseFloat(speed.value) * (1 + Math.min(Math.hypot(dx, dy), 30) * 0.06);
+    const gain = parseFloat(speed.value) * (1 + Math.min(Math.hypot(dx, dy), 30) * 0.05);
     pendX += dx * gain;
     pendY += dy * gain;
-    if (!moveRaf) moveRaf = requestAnimationFrame(flushMove);
+    if (Math.abs(pendX) >= 1 || Math.abs(pendY) >= 1) flushMove();
   }
   function flushScroll() {
     scrRaf = 0;
@@ -348,110 +356,160 @@
   };
   airRecenter.onclick = () => { airBase = null; toast('Air mouse centrato'); };
 
-  /* ---------- Mappa monitor (23) ---------- */
-  function renderMonitorMap(sys) {
-    const map = q('#monitor-map');
-    if (!map || !sys.monitors) return;
-    map.replaceChildren();
-    for (const m of sys.monitors) {
-      const box = document.createElement('button');
-      box.type = 'button';
-      box.className = 'mon-box' + (sys.cursor?.monitorId === m.id ? ' active' : '');
-      box.setAttribute('aria-label', `Sposta puntatore su ${m.name}`);
-      const title = document.createElement('span');
-      title.className = 'mon-title';
-      title.textContent = m.name;
-      const res = document.createElement('span');
-      res.className = 'mon-res';
-      res.textContent = `${m.width}×${m.height}`;
-      box.append(title, res);
-      if (sys.cursor?.monitorId === m.id) {
-        const cur = document.createElement('span');
-        cur.className = 'mon-cursor';
-        cur.style.left = `${(sys.cursor.x ?? 0.5) * 100}%`;
-        cur.style.top = `${(sys.cursor.y ?? 0.5) * 100}%`;
-        box.append(cur);
+  /* ---------- Schermi collegati & Disposizione (99) ---------- */
+  function sendSysCmdFallback(cmd, extra = {}) {
+    if (send({ t: 'sys_cmd', cmd, ...extra })) return;
+    api('/api/system/cmd', { method: 'POST', body: { cmd, ...extra } })
+      .then((res) => {
+        if (res.sys) {
+          lastSys = res.sys;
+          renderMonitorsInfo(lastSys);
+          syncPresentation(lastSys);
+          syncTvContext(lastSys);
+          document.dispatchEvent(new CustomEvent('sysstate', { detail: lastSys }));
+        }
+        for (const msg of res.messages || []) {
+          if (msg.t === 'toast') toast(msg.msg, !!msg.bad);
+        }
+      })
+      .catch((e) => toast(e.message, true));
+  }
+
+  function renderMonitorsInfo(sys) {
+    const list = q('#monitors-info');
+    if (list && sys.monitors) {
+      list.replaceChildren();
+      if (!sys.monitors.length) {
+        const p = document.createElement('p');
+        p.className = 'muted small-lbl';
+        p.textContent = 'Nessuno schermo rilevato.';
+        list.append(p);
+      } else {
+        for (const m of sys.monitors) {
+          const row = document.createElement('div');
+          row.className = 'item-row';
+          const main = document.createElement('div');
+          main.className = 'item-row-main';
+          const ttl = document.createElement('span');
+          ttl.className = 'item-row-title';
+          ttl.textContent = m.name + (m.primary ? ' · Principale' : '');
+          const sub = document.createElement('span');
+          sub.className = 'item-row-sub';
+          sub.textContent = `${m.width}×${m.height} · Luminosità ${m.brightness ?? sys.brightness}%`;
+          main.append(ttl, sub);
+          row.append(main);
+          list.append(row);
+        }
       }
-      box.onclick = (e) => {
-        const r = box.getBoundingClientRect();
-        const x = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
-        const y = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
-        send({ t: 'warp_cursor', monitorId: m.id, x, y });
-        toast(`Puntatore su ${m.name}`);
-      };
-      map.append(box);
     }
     document.querySelectorAll('[data-dmode]').forEach((b) => {
       b.setAttribute('aria-pressed', String(b.dataset.dmode === sys.displayMode));
     });
   }
   document.querySelectorAll('[data-dmode]').forEach((b) => {
-    b.onclick = () => send({ t: 'sys_cmd', cmd: 'display_mode', mode: b.dataset.dmode });
+    b.onclick = () => sendSysCmdFallback('display_mode', { mode: b.dataset.dmode });
   });
 
   /* ---------- Presentazione (24) ---------- */
-  let presSeconds = 0;
-  let presTimerId = 0;
-  const fmtTimer = (sec) => `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
-  q('#pres-timer-toggle').onclick = () => {
-    if (presTimerId) {
-      clearInterval(presTimerId);
-      presTimerId = 0;
-      q('#pres-timer-toggle').textContent = 'Avvia';
-    } else {
-      presTimerId = setInterval(() => { presSeconds += 1; q('#pres-timer').textContent = fmtTimer(presSeconds); }, 1000);
-      q('#pres-timer-toggle').textContent = 'Pausa';
-    }
-  };
-  q('#pres-timer-reset').onclick = () => {
-    presSeconds = 0;
-    q('#pres-timer').textContent = '00:00';
-  };
-  q('#pres-prev').onclick = () => { send({ t: 'sys_cmd', cmd: 'pres', action: 'prev' }); send({ t: 'key', k: 'left', mods: [] }); };
-  q('#pres-next').onclick = () => { send({ t: 'sys_cmd', cmd: 'pres', action: 'next' }); send({ t: 'key', k: 'right', mods: [] }); };
-  q('#pres-black').onclick = () => { send({ t: 'sys_cmd', cmd: 'pres', action: 'black' }); send({ t: 'key', k: 'b', mods: [] }); };
-  q('#pres-laser-toggle').onclick = () => send({ t: 'sys_cmd', cmd: 'pres', action: 'laser_toggle' });
+  q('#pres-focus-btn').onclick = () => sendSysCmdFallback('pres', { action: 'focus' });
+  q('#pres-prev').onclick = () => sendSysCmdFallback('pres', { action: 'prev' });
+  q('#pres-next').onclick = () => sendSysCmdFallback('pres', { action: 'next' });
+  q('#pres-black').onclick = () => sendSysCmdFallback('pres', { action: 'black' });
+  q('#pres-laser-toggle').onclick = () => sendSysCmdFallback('pres', { action: 'laser_toggle' });
 
   const laserPad = q('#laser-pad');
   const laserDot = q('#laser-dot');
   let laserDown = false;
-  function sendLaser(e) {
+  let lastLaserSentAt = 0;
+  function sendLaser(e, force = false) {
     const r = laserPad.getBoundingClientRect();
     const x = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
     const y = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
     laserDot.hidden = false;
     laserDot.style.left = `${x * 100}%`;
     laserDot.style.top = `${y * 100}%`;
-    send({ t: 'sys_cmd', cmd: 'pres', action: 'laser_move', x, y });
+    const now = performance.now();
+    if (force || now - lastLaserSentAt >= 20) {
+      lastLaserSentAt = now;
+      send({ t: 'sys_cmd', cmd: 'pres', action: 'laser_move', x, y });
+    }
   }
-  laserPad.addEventListener('pointerdown', (e) => { laserDown = true; laserPad.setPointerCapture(e.pointerId); sendLaser(e); });
-  laserPad.addEventListener('pointermove', (e) => { if (laserDown) sendLaser(e); });
+  laserPad.addEventListener('pointerdown', (e) => { laserDown = true; laserPad.setPointerCapture(e.pointerId); sendLaser(e, true); });
+  laserPad.addEventListener('pointermove', (e) => { if (laserDown) sendLaser(e, false); });
   const endLaser = () => { if (laserDown) { laserDown = false; send({ t: 'sys_cmd', cmd: 'pres', action: 'laser_off' }); } };
   laserPad.addEventListener('pointerup', endLaser);
   laserPad.addEventListener('pointercancel', endLaser);
 
   function syncPresentation(sys) {
-    if (!sys.presentation) return;
-    q('#pres-slide').textContent = String(sys.presentation.slide || 1);
-    q('#pres-black').setAttribute('aria-pressed', String(!!sys.presentation.blackScreen));
-    q('#pres-laser-toggle').setAttribute('aria-pressed', String(!!sys.presentation.laserActive));
-    laserDot.hidden = !sys.presentation.laserActive;
-    if (sys.presentation.laserActive) {
-      laserDot.style.left = `${(sys.presentation.laserX ?? 0.5) * 100}%`;
-      laserDot.style.top = `${(sys.presentation.laserY ?? 0.5) * 100}%`;
+    const p = sys.presentation;
+    if (!p) return;
+    q('#pres-slide').textContent = String(p.slide || 1);
+    const pill = q('#pres-status-pill');
+    const focusBtn = q('#pres-focus-btn');
+    if (p.detected) {
+      pill.className = 'pres-status-pill ok';
+      pill.textContent = `Rilevata: ${p.appName || 'Presentazione'}${p.focused ? ' (attiva)' : ''}`;
+      focusBtn.hidden = !!p.focused;
+    } else {
+      pill.className = 'pres-status-pill';
+      pill.textContent = 'Nessuna presentazione aperta sul PC';
+      focusBtn.hidden = true;
+    }
+    const hint = q('#laser-pad-hint');
+    if (hint) {
+      if (p.overlayError) hint.textContent = `Overlay PC: ${p.overlayError}`;
+      else hint.textContent = 'Tieni premuto o trascina per muovere il puntatore laser sul PC';
+    }
+    q('#pres-black').setAttribute('aria-pressed', String(!!p.blackScreen));
+    q('#pres-laser-toggle').setAttribute('aria-pressed', String(!!p.laserActive));
+    laserDot.hidden = !p.laserActive;
+    if (p.laserActive) {
+      laserDot.style.left = `${(p.laserX ?? 0.5) * 100}%`;
+      laserDot.style.top = `${(p.laserY ?? 0.5) * 100}%`;
     }
   }
 
   /* ---------- Telecomando TV (26) ---------- */
-  let tvProfile = 'vlc';
+  let tvProfile = '';
+  let manualTvPick = false;
+  function syncTvContext(sys) {
+    const ctx = sys.tvContext || { available: [], active: null };
+    const avail = Array.isArray(ctx.available) ? ctx.available : [];
+    const bar = q('#tv-profiles');
+    const emptyMsg = q('#tv-empty');
+    if (emptyMsg) emptyMsg.hidden = avail.length > 0;
+    if (bar) bar.hidden = avail.length === 0;
+
+    if (avail.length > 0) {
+      if (!avail.includes(tvProfile) || (!manualTvPick && ctx.active && avail.includes(ctx.active))) {
+        tvProfile = (ctx.active && avail.includes(ctx.active)) ? ctx.active : avail[0];
+      }
+    } else {
+      tvProfile = '';
+      manualTvPick = false;
+    }
+
+    document.querySelectorAll('[data-tvprofile]').forEach((b) => {
+      const p = b.dataset.tvprofile;
+      const show = avail.includes(p);
+      b.hidden = !show;
+      b.setAttribute('aria-pressed', String(show && p === tvProfile));
+    });
+    document.querySelectorAll('#pad-mode-tv [data-tv]').forEach((b) => {
+      b.disabled = avail.length === 0;
+    });
+  }
+
   document.querySelectorAll('[data-tvprofile]').forEach((b) => {
     b.onclick = () => {
+      manualTvPick = true;
       tvProfile = b.dataset.tvprofile;
       document.querySelectorAll('[data-tvprofile]').forEach((x) => x.setAttribute('aria-pressed', String(x.dataset.tvprofile === tvProfile)));
     };
   });
   document.querySelectorAll('[data-tv]').forEach((b) => {
     b.onclick = () => {
+      if (!tvProfile) { toast('Apri YouTube, Netflix o VLC sul PC', true); return; }
       navigator.vibrate?.(10);
       send({ t: 'tv_cmd', profile: tvProfile, key: b.dataset.tv });
     };
@@ -604,6 +662,13 @@
   const modeBtns = document.querySelectorAll('[data-mode]');
   let clipMode = store.get('clipmode', 'paste');
 
+  async function refreshClipboard() {
+    try {
+      const m = await api('/api/clipboard');
+      renderClip(m);
+    } catch { /* ignore */ }
+  }
+
   function setMode(m) {
     clipMode = m;
     store.set('clipmode', m);
@@ -618,18 +683,24 @@
     try {
       await api('/api/clipboard/text', { method: 'POST', body: { text: val } });
       q('#clip-input').value = '';
-      send({ t: 'clip_sub' });
+      if (!send({ t: 'clip_sub' })) await refreshClipboard();
       toast('Inviato agli appunti del PC');
     } catch (e) { toast(e.message, true); }
   };
 
   q('#clip-paste-phone').onclick = async () => {
+    if (!window.isSecureContext || !navigator.clipboard?.readText) {
+      q('#clip-input').focus();
+      toast('Tocca a lungo nel campo sopra → Incolla (su HTTP Android blocca lettura automatica)', true);
+      return;
+    }
     try {
       const txt = await navigator.clipboard.readText();
       if (!txt) { toast('Appunti del telefono vuoti', true); return; }
       q('#clip-input').value = txt;
       toast('Incollato dal telefono');
     } catch {
+      q('#clip-input').focus();
       toast('Incolla manualmente nel campo sopra', true);
     }
   };
@@ -651,7 +722,7 @@
     fd.append('image', file);
     try {
       await api('/api/clipboard/image', { method: 'POST', body: fd });
-      send({ t: 'clip_sub' });
+      if (!send({ t: 'clip_sub' })) await refreshClipboard();
       toast('Immagine inviata agli appunti del PC');
     } catch (err) { toast(err.message, true); }
     e.target.value = '';
@@ -660,7 +731,7 @@
   function renderClip(m) {
     clipList.replaceChildren();
     clipNote.textContent = m.error || (m.backend ? `Fonte: ${m.backend}` : '');
-    if (!m.items.length) {
+    if (!m.items?.length) {
       const p = document.createElement('p');
       p.className = 'clip-empty';
       p.textContent = m.error ? '' : 'Gli appunti sono vuoti. Copia qualcosa sul PC o invia dal telefono.';
@@ -690,11 +761,16 @@
         meta.textContent = `${it.len} caratteri`;
         main.append(meta);
       }
-      main.onclick = () => {
+      main.onclick = async () => {
         navigator.vibrate?.(10);
         row.classList.add('sent');
         setTimeout(() => row.classList.remove('sent'), 400);
-        send({ t: 'clip_paste', id: it.id, mode: clipMode });
+        if (!send({ t: 'clip_paste', id: it.id, mode: clipMode })) {
+          try {
+            const r = await api('/api/clipboard/paste', { method: 'POST', body: { id: it.id, mode: clipMode } });
+            toast(r.msg || 'Incollato');
+          } catch (e) { toast(e.message, true); }
+        }
       };
       row.append(main);
 
@@ -716,7 +792,13 @@
 
   q('#clip-clear').onclick = async () => {
     const ok = await window.confirmDanger('Svuota appunti', 'Svuotare la cronologia degli appunti del PC?', 'Svuota');
-    if (ok) send({ t: 'clip_clear' });
+    if (!ok) return;
+    if (!send({ t: 'clip_clear' })) {
+      try {
+        await api('/api/clipboard/clear', { method: 'POST' });
+        await refreshClipboard();
+      } catch (e) { toast(e.message, true); }
+    }
   };
 
   resetCap();

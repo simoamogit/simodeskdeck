@@ -5,6 +5,8 @@ import {
   collapseHome,
   expandHome,
   isRealHost,
+  resolveXdgUserDirs,
+  runCmd,
   runCmdSync,
   spawnDetachedWithLog,
   whichCmd,
@@ -29,15 +31,26 @@ export interface AppEntry {
   terminal?: boolean;
 }
 
+function buildFolderTiles(): AppEntry[] {
+  const xdg = isRealHost() ? resolveXdgUserDirs() : {};
+  const docs = xdg.documents ? collapseHome(xdg.documents) : '~/Documenti';
+  const dls = xdg.download ? collapseHome(xdg.download) : '~/Scaricati';
+  const pics = xdg.pictures ? collapseHome(xdg.pictures) : '~/Immagini';
+  const desk = xdg.desktop ? collapseHome(xdg.desktop) : '~/Progetti';
+  return [
+    { id: `folder:${docs}`, name: `Cartella ${docs.split('/').pop() || 'Documenti'}`, kind: 'folder', color: '#1e3a8a', accent: '#93c5fd', glyph: 'folder', targetPath: docs },
+    { id: `folder:${dls}`, name: `Cartella ${dls.split('/').pop() || 'Scaricati'}`, kind: 'folder', color: '#0369a1', accent: '#bae6fd', glyph: 'folder', targetPath: dls },
+    { id: `folder:${pics}`, name: `Cartella ${pics.split('/').pop() || 'Immagini'}`, kind: 'folder', color: '#6d28d9', accent: '#ddd6fe', glyph: 'folder', targetPath: pics },
+    { id: `folder:${desk}`, name: `Cartella ${desk.split('/').pop() || 'Scrivania'}`, kind: 'folder', color: '#0f766e', accent: '#99f6e4', glyph: 'folder', targetPath: desk },
+  ];
+}
+
 const SPECIAL_TILES: AppEntry[] = [
   { id: 'toggle:mic-mute', name: 'Microfono muto', kind: 'toggle', color: '#3b3355', accent: '#f472b6', glyph: 'mic' },
   { id: 'toggle:dnd', name: 'Non disturbare', kind: 'toggle', color: '#3730a3', accent: '#c7d2fe', glyph: 'moon' },
   { id: 'toggle:vpn', name: 'VPN', kind: 'toggle', color: '#065f46', accent: '#6ee7b7', glyph: 'shield' },
   { id: 'toggle:nightlight', name: 'Luce notturna', kind: 'toggle', color: '#7c2d12', accent: '#fed7aa', glyph: 'sun' },
-  { id: 'folder:~/Documenti', name: 'Cartella Documenti', kind: 'folder', color: '#1e3a8a', accent: '#93c5fd', glyph: 'folder', targetPath: '~/Documenti' },
-  { id: 'folder:~/Scaricati', name: 'Cartella Scaricati', kind: 'folder', color: '#0369a1', accent: '#bae6fd', glyph: 'folder', targetPath: '~/Scaricati' },
-  { id: 'folder:~/Immagini', name: 'Cartella Immagini', kind: 'folder', color: '#6d28d9', accent: '#ddd6fe', glyph: 'folder', targetPath: '~/Immagini' },
-  { id: 'folder:~/Progetti', name: 'Cartella Progetti', kind: 'folder', color: '#0f766e', accent: '#99f6e4', glyph: 'folder', targetPath: '~/Progetti' },
+  ...buildFolderTiles(),
 ];
 
 const DEMO_APPS: AppEntry[] = [
@@ -383,7 +396,9 @@ export class AppCatalog {
         if (picked.length >= 5) break;
       }
     }
-    picked.push('toggle:mic-mute', 'toggle:dnd', 'toggle:vpn', 'folder:~/Documenti');
+    const xdg = resolveXdgUserDirs();
+    const docTile = `folder:${xdg.documents ? collapseHome(xdg.documents) : '~/Documenti'}`;
+    picked.push('toggle:mic-mute', 'toggle:dnd', 'toggle:vpn', docTile);
     return picked;
   }
 
@@ -457,11 +472,17 @@ export class AppCatalog {
     throw new Error(`Impossibile avviare ${entry.name}`);
   }
 
-  detectRunningAppIds(): string[] {
+  async detectRunningAppIdsAsync(): Promise<string[]> {
     if (!this.realMode) return [];
-    const { stdout } = runCmdSync('ps', ['-eo', 'comm,args'], 1500);
+    const { stdout } = await runCmd('ps', ['-eo', 'comm'], 1500, undefined, { LANG: 'C', LC_ALL: 'C' });
     if (!stdout) return [];
-    const lines = stdout.toLowerCase().split(/\r?\n/);
+    const comms = new Set(
+      stdout
+        .toLowerCase()
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    );
     const running: string[] = [];
     for (const app of this.apps.values()) {
       if (app.kind !== 'app') continue;
@@ -470,14 +491,40 @@ export class AppCatalog {
       const shortId = app.id.split('.').pop()?.toLowerCase() || app.id.toLowerCase();
       const needle = exeBase && exeBase !== 'flatpak' && exeBase !== 'env' ? exeBase : shortId;
       if (needle.length < 3) continue;
-      if (lines.some((ln) => ln.includes(needle))) {
+      if (comms.has(needle) || comms.has(needle.slice(0, 15))) {
         running.push(app.id);
       }
     }
     return running;
   }
 
-  closeAppOnHost(app: AppEntry, force: boolean): boolean {
+  detectRunningAppIds(): string[] {
+    if (!this.realMode) return [];
+    const { stdout } = runCmdSync('ps', ['-eo', 'comm'], 1500);
+    if (!stdout) return [];
+    const comms = new Set(
+      stdout
+        .toLowerCase()
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    );
+    const running: string[] = [];
+    for (const app of this.apps.values()) {
+      if (app.kind !== 'app') continue;
+      const tokens = app.execCmd ? parseExecTokens(app.execCmd) : [];
+      const exeBase = tokens[0] ? path.basename(tokens[0]).toLowerCase() : '';
+      const shortId = app.id.split('.').pop()?.toLowerCase() || app.id.toLowerCase();
+      const needle = exeBase && exeBase !== 'flatpak' && exeBase !== 'env' ? exeBase : shortId;
+      if (needle.length < 3) continue;
+      if (comms.has(needle) || comms.has(needle.slice(0, 15))) {
+        running.push(app.id);
+      }
+    }
+    return running;
+  }
+
+  async closeAppOnHost(app: AppEntry, force: boolean): Promise<boolean> {
     if (!this.realMode) return false;
     const tokens = app.execCmd ? parseExecTokens(app.execCmd) : [];
     const exeBase = tokens[0] ? path.basename(tokens[0]) : '';
@@ -485,9 +532,9 @@ export class AppCatalog {
     const target = exeBase && exeBase !== 'flatpak' && exeBase !== 'env' ? exeBase : shortId;
     if (!target || target.length < 2) return false;
     const sig = force ? '-KILL' : '-TERM';
-    const res = runCmdSync('pkill', [sig, '-x', target], 1500);
+    const res = await runCmd('pkill', [sig, '-x', target], 1500);
     if (res.code === 0) return true;
-    const resF = runCmdSync('pkill', [sig, '-f', target], 1500);
+    const resF = await runCmd('pkill', [sig, '-f', target], 1500);
     return resF.code === 0;
   }
 

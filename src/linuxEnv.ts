@@ -150,12 +150,14 @@ export async function runCmd(
   bin: string,
   args: string[],
   timeoutMs = 4000,
-  input?: string | Buffer
+  input?: string | Buffer,
+  extraEnv?: Record<string, string>
 ): Promise<{ stdout: string; stderr: string; code: number }> {
+  const env = extraEnv ? { ...process.env, ...extraEnv } : process.env;
   try {
     if (input !== undefined) {
       return await new Promise((resolve) => {
-        const child = spawn(bin, args, { env: process.env, stdio: ['pipe', 'pipe', 'pipe'] });
+        const child = spawn(bin, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
         const outChunks: Buffer[] = [];
         const errChunks: Buffer[] = [];
         const timer = setTimeout(() => {
@@ -183,7 +185,7 @@ export async function runCmd(
     const { stdout, stderr } = await execFileAsync(bin, args, {
       timeout: timeoutMs,
       maxBuffer: 8 * 1024 * 1024,
-      env: process.env,
+      env,
     });
     return { stdout: String(stdout || ''), stderr: String(stderr || ''), code: 0 };
   } catch (err: unknown) {
@@ -193,6 +195,133 @@ export async function runCmd(
       stderr: String(e.stderr || e.message || ''),
       code: typeof e.code === 'number' ? e.code : 1,
     };
+  }
+}
+
+export interface XdgUserDirs {
+  documents?: string;
+  download?: string;
+  pictures?: string;
+  videos?: string;
+  desktop?: string;
+  music?: string;
+}
+
+export function resolveXdgUserDirs(home = os.homedir()): XdgUserDirs {
+  const result: XdgUserDirs = {};
+  try {
+    const cfg = path.join(home, '.config', 'user-dirs.dirs');
+    if (fs.existsSync(cfg)) {
+      const txt = fs.readFileSync(cfg, 'utf8');
+      const mapKey: Record<string, keyof XdgUserDirs> = {
+        XDG_DOCUMENTS_DIR: 'documents',
+        XDG_DOWNLOAD_DIR: 'download',
+        XDG_PICTURES_DIR: 'pictures',
+        XDG_VIDEOS_DIR: 'videos',
+        XDG_DESKTOP_DIR: 'desktop',
+        XDG_MUSIC_DIR: 'music',
+      };
+      for (const line of txt.split(/\r?\n/)) {
+        const m = line.match(/^(XDG_[A-Z_]+_DIR)="?(.*)"?$/);
+        if (!m) continue;
+        const prop = mapKey[m[1]];
+        if (!prop) continue;
+        let val = m[2].replace(/^"|"$/g, '').replace(/\$HOME/g, home);
+        if (!path.isAbsolute(val)) val = path.join(home, val);
+        if (val && fs.existsSync(val)) {
+          result[prop] = val;
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const fallbacks: Array<[keyof XdgUserDirs, string[]]> = [
+    ['documents', ['Documenti', 'Documents']],
+    ['download', ['Scaricati', 'Downloads']],
+    ['pictures', ['Immagini', 'Pictures']],
+    ['videos', ['Video', 'Videos']],
+    ['desktop', ['Scrivania', 'Desktop']],
+    ['music', ['Musica', 'Music']],
+  ];
+  for (const [key, names] of fallbacks) {
+    if (!result[key]) {
+      for (const name of names) {
+        const p = path.join(home, name);
+        if (fs.existsSync(p)) {
+          result[key] = p;
+          break;
+        }
+      }
+    }
+  }
+  return result;
+}
+
+export function ensureHttpsCert(
+  configDir: string,
+  lanIp: string,
+  hostName: string
+): { key: string; cert: string } | null {
+  const tlsDir = path.join(configDir, 'tls');
+  const keyPath = path.join(tlsDir, 'key.pem');
+  const certPath = path.join(tlsDir, 'cert.pem');
+  const metaPath = path.join(tlsDir, 'san.txt');
+
+  const safeHost = hostName.replace(/[^a-zA-Z0-9-]/g, '').toLowerCase() || 'deskdeck';
+  const san = `DNS:localhost,DNS:${safeHost},DNS:${safeHost}.local,IP:127.0.0.1${lanIp && lanIp !== '0.0.0.0' ? `,IP:${lanIp}` : ''}`;
+
+  try {
+    if (
+      fs.existsSync(keyPath) &&
+      fs.existsSync(certPath) &&
+      fs.existsSync(metaPath) &&
+      fs.readFileSync(metaPath, 'utf8').trim() === san
+    ) {
+      return {
+        key: fs.readFileSync(keyPath, 'utf8'),
+        cert: fs.readFileSync(certPath, 'utf8'),
+      };
+    }
+
+    const openssl = whichCmd('openssl');
+    if (!openssl) return null;
+    fs.mkdirSync(tlsDir, { recursive: true, mode: 0o700 });
+
+    const confPath = path.join(tlsDir, 'openssl.cnf');
+    fs.writeFileSync(
+      confPath,
+      `[req]
+distinguished_name = dn
+x509_extensions = v3_req
+prompt = no
+
+[dn]
+CN = ${safeHost}.local
+
+[v3_req]
+subjectAltName = ${san}
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+`,
+      'utf8'
+    );
+
+    execFileSync(
+      openssl,
+      ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-keyout', keyPath, '-out', certPath, '-days', '825', '-config', confPath],
+      { stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000 }
+    );
+    fs.chmodSync(keyPath, 0o600);
+    fs.writeFileSync(metaPath, san, 'utf8');
+    return {
+      key: fs.readFileSync(keyPath, 'utf8'),
+      cert: fs.readFileSync(certPath, 'utf8'),
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -283,6 +412,7 @@ export interface PersistedConfig {
     pdfApp?: string;
     keyboardLayout?: string;
     wizardDone?: boolean;
+    https?: boolean;
   };
 }
 

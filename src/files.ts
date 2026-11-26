@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { collapseHome, expandHome, isRealHost } from './linuxEnv.js';
+import { expandHome, isRealHost, resolveXdgUserDirs } from './linuxEnv.js';
 import { renderAlbumArtPng } from './pngRenderer.js';
 
 export type FileKind = 'image' | 'video' | 'audio' | 'text' | 'pdf' | 'other';
@@ -158,9 +158,11 @@ export class FileStore {
   private realPathById = new Map<string, string>();
   private shares = new Map<string, ShareLink>();
   private readonly realMode: boolean;
+  private readonly homeRoot: string;
 
-  constructor(realMode = isRealHost()) {
+  constructor(realMode = isRealHost(), homeRoot?: string) {
     this.realMode = realMode;
+    this.homeRoot = homeRoot || os.homedir();
     if (!this.realMode) {
       this.seed();
     }
@@ -259,9 +261,30 @@ startxref
     );
   }
 
+  private collapseRel(absPath: string): string {
+    const home = path.resolve(this.homeRoot);
+    const resolved = path.resolve(absPath);
+    if (resolved === home) return '~';
+    if (resolved.startsWith(home + path.sep)) {
+      return `~/${resolved.slice(home.length + 1).replace(/\\/g, '/')}`;
+    }
+    return resolved;
+  }
+
   private resolveSafeHome(dirInput?: string): string {
-    const homeReal = fs.realpathSync(os.homedir());
-    const expanded = expandHome((dirInput || '~').trim() || '~');
+    let homeReal: string;
+    try {
+      homeReal = fs.realpathSync(this.homeRoot);
+    } catch {
+      homeReal = path.resolve(this.homeRoot);
+    }
+    const raw = (dirInput || '~').trim() || '~';
+    const expanded =
+      raw === '~'
+        ? homeReal
+        : raw.startsWith('~/')
+          ? path.join(homeReal, raw.slice(2))
+          : expandHome(raw);
     let resolved: string;
     try {
       resolved = fs.realpathSync(expanded);
@@ -282,7 +305,7 @@ startxref
     return {
       id,
       name,
-      dir: collapseHome(path.dirname(absPath)),
+      dir: this.collapseRel(path.dirname(absPath)),
       absPath,
       mime,
       kind: classifyMime(name, mime),
@@ -293,25 +316,64 @@ startxref
 
   normalizeDir(dir?: string): string {
     if (this.realMode) {
-      return collapseHome(this.resolveSafeHome(dir));
+      return this.collapseRel(this.resolveSafeHome(dir));
     }
     const raw = (dir || '~').trim().replace(/\/+$/, '') || '~';
     return this.dirs.has(raw) ? raw : '~';
   }
 
+  getQuickDirs(): Array<{ label: string; path: string }> {
+    if (!this.realMode) {
+      return [
+        { label: 'Home', path: '~' },
+        { label: 'Documenti', path: '~/Documenti' },
+        { label: 'Scaricati', path: '~/Scaricati' },
+        { label: 'Immagini', path: '~/Immagini' },
+        { label: 'Video', path: '~/Video' },
+        { label: 'Progetti', path: '~/Progetti' },
+      ];
+    }
+    const out: Array<{ label: string; path: string }> = [{ label: 'Home', path: '~' }];
+    const xdg = resolveXdgUserDirs(this.homeRoot);
+    const candidates: Array<{ label: string; abs: string | undefined }> = [
+      { label: 'Documenti', abs: xdg.documents },
+      { label: 'Scaricati', abs: xdg.download },
+      { label: 'Scrivania', abs: xdg.desktop },
+      { label: 'Immagini', abs: xdg.pictures },
+      { label: 'Musica', abs: xdg.music },
+      { label: 'Video', abs: xdg.videos },
+    ];
+    const seen = new Set<string>(['~']);
+    for (const c of candidates) {
+      if (!c.abs || !fs.existsSync(c.abs)) continue;
+      const collapsed = this.collapseRel(c.abs);
+      if (seen.has(collapsed)) continue;
+      seen.add(collapsed);
+      out.push({ label: c.label, path: collapsed });
+    }
+    return out;
+  }
+
   listAllDirs(): string[] {
     if (this.realMode) {
-      const home = os.homedir();
-      const out = ['~'];
+      const home = this.resolveSafeHome('~');
+      const set = new Set<string>(['~']);
+      for (const q of this.getQuickDirs()) set.add(q.path);
       try {
         for (const ent of fs.readdirSync(home, { withFileTypes: true })) {
-          if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
-          out.push(`~/${ent.name}`);
+          if (ent.name.startsWith('.')) continue;
+          const full = path.join(home, ent.name);
+          try {
+            const st = fs.statSync(full);
+            if (st.isDirectory()) set.add(this.collapseRel(full));
+          } catch {
+            // ignore broken symlink
+          }
         }
       } catch {
         // ignore
       }
-      return out.sort((a, b) => a.localeCompare(b, 'it'));
+      return Array.from(set).sort((a, b) => a.localeCompare(b, 'it'));
     }
     return Array.from(this.dirs).sort((a, b) => a.localeCompare(b, 'it'));
   }
@@ -319,7 +381,7 @@ startxref
   listDir(dirInput?: string) {
     if (this.realMode) {
       const absDir = this.resolveSafeHome(dirInput);
-      const current = collapseHome(absDir);
+      const current = this.collapseRel(absDir);
       const subdirs: Array<{ name: string; path: string; count: number }> = [];
       const files: FileMeta[] = [];
 
@@ -334,20 +396,20 @@ startxref
         if (ent.name.startsWith('.')) continue;
         const full = path.join(absDir, ent.name);
         try {
-          if (ent.isDirectory()) {
+          const st = fs.statSync(full);
+          if (st.isDirectory()) {
             let count = 0;
             try {
               count = fs.readdirSync(full).filter((n) => !n.startsWith('.')).length;
             } catch {
               count = 0;
             }
-            subdirs.push({ name: ent.name, path: collapseHome(full), count });
-          } else if (ent.isFile()) {
-            const st = fs.statSync(full);
+            subdirs.push({ name: ent.name, path: this.collapseRel(full), count });
+          } else if (st.isFile()) {
             files.push(this.registerRealFile(full, st));
           }
         } catch {
-          // ignore unreadable entry
+          // ignore unreadable entry or broken symlink
         }
       }
 
@@ -356,10 +418,11 @@ startxref
 
       return {
         path: current,
-        parent: current === '~' ? null : collapseHome(path.dirname(absDir)),
+        parent: current === '~' ? null : this.collapseRel(path.dirname(absDir)),
         dirs: subdirs,
         files,
         allDirs: this.listAllDirs(),
+        quickDirs: this.getQuickDirs(),
       };
     }
 
@@ -399,6 +462,7 @@ startxref
       dirs: subdirs,
       files,
       allDirs: this.listAllDirs(),
+      quickDirs: this.getQuickDirs(),
     };
   }
 
@@ -406,9 +470,19 @@ startxref
     const q = query.trim().toLowerCase();
     if (this.realMode) {
       const results: FileMeta[] = [];
-      const home = os.homedir();
+      const home = this.resolveSafeHome('~');
+      const seenDirs = new Set<string>();
       const walk = (dirPath: string, depth: number) => {
         if (depth > 4 || results.length >= 80) return;
+        let realDir = dirPath;
+        try {
+          realDir = fs.realpathSync(dirPath);
+        } catch {
+          return;
+        }
+        if (seenDirs.has(realDir)) return;
+        seenDirs.add(realDir);
+
         let entries: fs.Dirent[];
         try {
           entries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -419,17 +493,17 @@ startxref
           if (results.length >= 80) break;
           if (ent.name.startsWith('.') || SKIP_SEARCH_DIRS.has(ent.name)) continue;
           const full = path.join(dirPath, ent.name);
-          if (ent.isDirectory()) {
-            walk(full, depth + 1);
-          } else if (ent.isFile()) {
-            if (!q || ent.name.toLowerCase().includes(q) || collapseHome(dirPath).toLowerCase().includes(q)) {
-              try {
-                const st = fs.statSync(full);
+          try {
+            const st = fs.statSync(full);
+            if (st.isDirectory()) {
+              walk(full, depth + 1);
+            } else if (st.isFile()) {
+              if (!q || ent.name.toLowerCase().includes(q) || this.collapseRel(dirPath).toLowerCase().includes(q)) {
                 results.push(this.registerRealFile(full, st));
-              } catch {
-                // ignore
               }
             }
+          } catch {
+            // ignore broken entry
           }
         }
       };
@@ -460,7 +534,7 @@ startxref
       const absParent = this.resolveSafeHome(parentDir);
       const target = path.join(absParent, clean);
       fs.mkdirSync(target, { recursive: true });
-      return collapseHome(target);
+      return this.collapseRel(target);
     }
     const parent = this.normalizeDir(parentDir);
     const nextPath = parent === '~' ? `~/${clean}` : `${parent}/${clean}`;
