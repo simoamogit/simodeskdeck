@@ -1,0 +1,5 @@
+{
+  "name": "DeskDeck",
+  "description": "Controlla il tuo PC dal telefono: deck di app, touchpad, tastiera, musica, appunti e firma PDF.",
+  "requestFramePermissions": []
+}

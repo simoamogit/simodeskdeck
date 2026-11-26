@@ -1,5 +1,0 @@
-fastapi>=0.110
-uvicorn[standard]>=0.29
-qrcode>=7.4
-evdev>=1.7
-pymupdf>=1.24
